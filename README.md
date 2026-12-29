@@ -79,7 +79,7 @@ These do not depend on the AI model behaving:
 | `npm run build` then `npm start` | Start the built version |
 | `npm run check` | Test the keys and measure the delay |
 | `npm test` | Run the tests. They need no keys |
-| `node test/live-call.ts book` | Hold a real call with a computer voice as the caller (also `move`, `questions`). Uses your free limits |
+| `node test/live-call.ts book` | Hold a real call with a computer voice as the caller (also `move`, `fees`, `questions`). Uses your free limits |
 | `node test/sound-check.ts` | Test noise, echo, accents and interruptions with real speech. Uses a little speech credit, no AI requests |
 | `npm run typecheck` | Check types |
 | `npm run reset` | Clear demo data |
