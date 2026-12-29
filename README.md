@@ -6,18 +6,40 @@ It is a demo with an invented clinic and invented patients. Do not use it with r
 
 ## Start
 
-You need Node 24 or newer.
+You need Python 3.11 or newer. Node 24 is needed once, to build the pages.
 
-1. `npm install`
-2. `npm run dev`, which creates a `.env` file, then stop it with Ctrl+C
-3. Add your keys to `.env`. The free tiers need no card.
+1. Install, and build the pages:
+   ```
+   python -m venv .venv
+   .venv\Scripts\activate          (on Mac and Linux: source .venv/bin/activate)
+   pip install -r requirements.txt
+   npm install
+   npm run build
+   ```
+2. Copy `.env.example` to `.env` and add your keys. The free tiers need no card. Choose a `STAFF_PASSWORD` as well.
    - `DEEPGRAM_API_KEY` from https://console.deepgram.com
    - `GROQ_API_KEY` from https://console.groq.com/keys
    - `GEMINI_API_KEY` from https://aistudio.google.com/apikey (used when Groq is slow or over its limit)
-4. `npm run check` tests the keys and measures the delay
-5. `npm run dev`, then open http://localhost:3000
+3. `python -m scripts.check` tests the keys and measures the delay
+4. `python -m server`, then open http://localhost:3000
 
 The dashboard is at http://localhost:3000/staff. Its username and password are in `.env`. Headphones give the clearest calls, but are not required.
+
+## What it is built with
+
+- **Server:** Python with FastAPI, asyncio and SQLite. Every call, dashboard and booking runs in one process.
+- **Pages:** React and TypeScript, because browsers need JavaScript for the microphone and the sound.
+
+| File | What it does |
+|---|---|
+| `server/session.py` | One phone call: listening, answering, being interrupted, handing over |
+| `server/speech.py` | Speech to text and text to speech |
+| `server/llm.py` | Asks the AI models, and races them when one is slow |
+| `server/tools.py` | What the AI may ask the code to do, and the rules it cannot break |
+| `server/booking.py` | The calendar, waiting list and reminders |
+| `server/safety.py`, `heard.py`, `echo.py` | Emergencies, exact answers, and ignoring her own voice |
+| `server/api.py`, `app.py` | The staff dashboard's API and the web server |
+| `src/` | The pages |
 
 ## How a turn works
 
@@ -37,12 +59,11 @@ What keeps the delay low:
 - The first phrase is spoken before the rest of the answer exists.
 - One speech connection stays open for the whole call.
 - The database is in the same process, so lookups take about a millisecond.
+- Clear answers such as a name, a phone number, a birth date or "yes" are handled in code, without asking the AI.
 
 Each reply's delay is measured and shown on the call page, in the transcript, and in Reports.
 
-- Clear answers such as a name, a phone number, a birth date or "yes" are handled in code, without asking the AI.
-
-Measured on real calls from one home connection, from the caller's last word to the first sound: about 0.8 to 1.8 seconds, usually 1.2. About 0.35 seconds of that is the voice service, and 0.4 to 0.8 is making sure the caller has finished. A server closer to the speech service would be faster.
+Measured on spoken calls from one home connection, from the caller's last word to the first sound: usually about 1.2 seconds, and mostly between 0.8 and 2. About 0.3 seconds of that is the voice service, and 0.4 to 0.8 is making sure the caller has finished. The server itself adds about 0.02. A server closer to the speech service would be faster.
 
 ## Noise, echo and pauses
 
@@ -50,7 +71,7 @@ Measured on real calls from one home connection, from the caller's last word to 
 - **Background talk.** A stray word only makes her pause. A clear word such as "stop", or a few words, makes her stop. Speech much quieter than the caller is ignored while she talks.
 - **Pauses.** If a name, date or phone number stops partway, she waits for the rest.
 
-`node test/sound-check.ts` measures this with real speech recognition: eleven calls at once with different accents, room noise, speaker echo, a television and interruptions.
+`python -m scripts.sound_check` measures this with real speech recognition: eleven calls at once with different accents, room noise, speaker echo, a television and interruptions.
 
 ## What the code guarantees
 
@@ -75,12 +96,18 @@ These do not depend on the AI model behaving:
 
 | Command | What it does |
 |---|---|
-| `npm run dev` | Start for development |
-| `npm run build` then `npm start` | Start the built version |
-| `npm run check` | Test the keys and measure the delay |
-| `npm test` | Run the tests. They need no keys |
-| `node test/live-call.ts book` | Hold a real call with a computer voice as the caller (also `move`, `fees`, `questions`). Uses your free limits |
-| `node test/sound-check.ts` | Test noise, echo, accents and interruptions with real speech. Uses a little speech credit, no AI requests |
-| `npm run typecheck` | Check types |
-| `npm run reset` | Clear demo data |
-| `node test/fake-server.ts` | Run the app with stand-in services on port 3100 |
+| `python -m server` | Start it |
+| `python -m scripts.check` | Test the keys and measure the delay |
+| `python -m scripts.live_call book` | Hold a real call with a computer voice as the caller (also `move`, `fees`, `questions`). Uses your free limits |
+| `python -m scripts.sound_check` | Test noise, echo, accents and interruptions with real speech. Uses a little speech credit, no AI requests |
+| `python -m scripts.demo` | Run the app with stand-in services on port 3100. Needs no keys |
+| `python -m scripts.reset` | Clear demo data |
+
+For development, also run `pip install -r requirements-dev.txt`:
+
+| Command | What it does |
+|---|---|
+| `pytest` | Run the tests. They need no keys |
+| `mypy` and `ruff check` | Check types and style |
+| `npm run dev` | Work on the pages, with the server running as well |
+| `npm run build` | Build the pages again |
