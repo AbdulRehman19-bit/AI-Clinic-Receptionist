@@ -133,6 +133,7 @@ def test_only_numbers_and_dates_the_caller_said_are_accepted() -> None:
     ("text", "name"),
     [
         ("Laura Bennett.", "Laura Bennett"),
+        ("Laura Bennett,", "Laura Bennett"),
         ("My name is Mary Ann O'Neil", "Mary Ann O'Neil"),
         ("Yes, it's James Okafor.", "James Okafor"),
         ("Laura", None),

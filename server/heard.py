@@ -217,7 +217,7 @@ NAME_INTRO = regex.compile(
 
 
 def read_name(text: str) -> str | None:
-    words = NAME_INTRO.sub("", regex.sub(r"[.!]+\Z", "", text.strip())).split()
+    words = NAME_INTRO.sub("", regex.sub(r"[.,!]+\Z", "", text.strip())).split()
     if not 2 <= len(words) <= 4:
         return None
     good = all(
