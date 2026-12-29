@@ -1,7 +1,7 @@
 """What the AI model may ask the code to do. It can never change a record directly.
 
-Models sometimes invent details, so a phone number or birth date counts only if the caller said it, and nothing is
-booked, moved or cancelled until the caller has heard the details and agreed.
+Models sometimes invent details, so a birth date counts only if the caller said it, and a phone number only if they typed
+it. Nothing is booked, moved or cancelled until the caller has heard the details and agreed.
 """
 
 import json
@@ -19,11 +19,11 @@ from .clinic_time import WEEKDAYS, is_time, now_local, say_birth_date, say_phone
 from .db import Row, fetch_all, fetch_one, insert, run
 from .heard import (
     doctor_for,
+    is_for_someone_else,
     is_goodbye,
-    read_birth_date,
-    read_name,
-    read_phone,
+    read_details,
     read_reason,
+    read_single_name,
     said_birth_date,
     said_name,
     said_phone,
@@ -75,7 +75,11 @@ class Form:
     phone: str = ""
     dob: str = ""
     reason: str = ""
+    # How many times the name has been asked for.
+    name_asked: int = 0
     asked: Detail | None = None
+    # Only what the caller has said since this turn belongs to this booking.
+    since: int = 0
 
     def missing(self) -> list[Detail]:
         order: list[Detail] = ["name", "phone", "dob", "reason"]
@@ -105,6 +109,11 @@ class CallState:
     answering: str = ""
     # Everything the caller has said, one entry per turn.
     said: list[str] = field(default_factory=list)
+    # The ones that were typed, by their place in `said`. Phone numbers are misheard too often to take by voice.
+    typed: set[int] = field(default_factory=set)
+    # The page is showing a box for the phone number, filled in with what was heard, if anything.
+    phone_box: bool = False
+    phone_guess: str = ""
     pending: Pending | None = None
     # The times found by the latest search.
     offered: list[booking.Slot] = field(default_factory=list)
@@ -150,6 +159,9 @@ def tool(description: str) -> Callable[[F], F]:
 
 
 PhoneText = Annotated[str, Field(description="Digits only")]
+TypedPhone = Annotated[
+    str | None, Field(description="Digits only. Leave out unless the caller has typed it: this asks them to type it")
+]
 DateText = Annotated[str, Field(description="YYYY-MM-DD")]
 
 
@@ -181,12 +193,37 @@ def _verified_patients(c: CallState) -> list[Row]:
     return [p for p in found if p]
 
 
-def _must_be_said(c: CallState, phone: str, dob: str | None = None) -> None:
-    known = _verified_patients(c)
-    if not said_phone(c.said, phone) and not any(p["phone"] == phone for p in known):
-        raise BookingError("The caller has not said that phone number. Ask for the whole phone number.")
-    if dob and not said_birth_date(c.said, dob) and not any(p["dob"] == dob for p in known):
-        raise BookingError("The caller has not said that date of birth. Ask for the date of birth.")
+def _typed_phone(c: CallState, given: str | None, since: int = 0) -> str:
+    """The phone number the caller typed, or nothing. One that was only heard is kept, for them to check."""
+    typed = [c.said[i] for i in sorted(c.typed) if i >= since]
+    heard = _digits(given)
+    for phone in (heard, _details_in(typed).get("phone", "")):
+        # "Yes" to the number shown on the screen is as good as typing it.
+        agreed = phone == c.phone_guess and said_yes(c.last_caller_text)
+        known = any(p["phone"] == phone for p in _verified_patients(c))
+        if phone and (agreed or known or said_phone(typed, phone)):
+            c.phone_box, c.phone_guess = False, ""
+            return phone
+    if heard and said_phone(c.said[since:], heard):
+        c.phone_guess = heard
+    return ""
+
+
+def _ask_phone(c: CallState, first: str = "Please type the phone number") -> str:
+    """Opens the box on the caller's screen. Returns what to say about it."""
+    again, c.phone_box = c.phone_box, True
+    if c.phone_guess:
+        return "I've put the number I heard on your screen. Please correct it if you need to, then press Send."
+    if again:
+        return "I still need the phone number. Please type it in the box on your screen, then press Send."
+    return f"{first} in the box on your screen, then press Send."
+
+
+def _details_in(turns: list[str]) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for text in turns:
+        found |= read_details(text)[0]
+    return found
 
 
 def _digits(phone: str | None) -> str:
@@ -207,14 +244,11 @@ def _tidy_reason(reason: str | None) -> str:
 
 
 # What to ask for each missing detail: the first time, and when the answer was not understood.
+# The phone number is typed instead, see _ask_phone.
 QUESTIONS: dict[Detail, tuple[str, str]] = {
     "name": (
         "I'll hold that time for you. What is the patient's full name?",
         "Sorry, I didn't get the full name. Could you say the first and last name?",
-    ),
-    "phone": (
-        "Thank you. What's the best phone number?",
-        "Sorry, I didn't get the whole number. Could you say the phone number again?",
     ),
     "dob": (
         "And the patient's date of birth?",
@@ -222,12 +256,7 @@ QUESTIONS: dict[Detail, tuple[str, str]] = {
     ),
     "reason": ("And what is the visit for?", "Sorry, what is the reason for the visit?"),
 }
-READERS: dict[Detail, tuple[str, Callable[[str], str | None]]] = {
-    "name": ("patient_name", read_name),
-    "phone": ("phone", read_phone),
-    "dob": ("date_of_birth", read_birth_date),
-    "reason": ("reason", read_reason),
-}
+ARGUMENTS = {"name": "patient_name", "phone": "phone", "dob": "date_of_birth"}
 
 
 def quick_answer(text: str, c: CallState, turn: int) -> tuple[str, dict[str, str]] | None:
@@ -238,19 +267,54 @@ def quick_answer(text: str, c: CallState, turn: int) -> tuple[str, dict[str, str
     # With a change still waiting for a yes, the model should ask about it first.
     if not c.pending and is_goodbye(text):
         return "end_call", {}
-    if not c.asking or c.asking.turn != turn - 1:
+    asking = c.asking if c.asking and c.asking.turn == turn - 1 else None
+    # A detail also counts later than right after the question, as long as a booking is being put together.
+    form_open = c.form.asked is not None or (c.pending is not None and c.pending.kind == "booking")
+    if not asking and not form_open:
         return None
-    argument, read = READERS[c.asking.detail]
-    value = read(text)
-    return (c.asking.tool, {argument: value}) if value else None
+    tool_name = asking.tool if asking else "prepare_booking"
+    if c.phone_box and c.phone_guess and said_yes(text):
+        return tool_name, {"phone": c.phone_guess}
+    details, nothing_else = read_details(text, asking.detail if asking else None)
+    if details and nothing_else:
+        return tool_name, {ARGUMENTS[k]: v for k, v in details.items()}
+    if not asking or details:
+        return None
+    if asking.detail == "reason" and (reason := read_reason(text)):
+        return tool_name, {"reason": reason}
+    if asking.detail == "name" and c.form.name_asked > 1 and (name := read_single_name(text)):
+        return tool_name, {"patient_name": name}
+    return None
 
 
+def progress_note(c: CallState) -> str:
+    """Where a booking stands, repeated to the model in every turn. Smaller models lose track of it in a long call."""
+    f, p = c.form, c.pending
+    if p:
+        return (
+            f"(System note: you have read this back and are waiting for a yes: {p.visit or p.brief} "
+            "Yes: call confirm_change. A correction: call the same prepare tool with what changed.)"
+        )
+    if not f.start or not f.doctor_id:
+        return ""
+    known = {"name": f.name, "phone": f.phone, "date of birth": f.dob, "reason": f.reason}
+    have = "; ".join(f"{k} {v}" for k, v in known.items() if v) or "no details yet"
+    missing = ", ".join(k for k, v in known.items() if not v)
+    return (
+        f"(System note: a booking is in progress. Held: doctor_id {f.doctor_id}, start {f.start}. Already given, never ask "
+        f"again: {have}. Still missing: {missing}. Answer what the caller just said if it needs an answer, without asking "
+        "for a detail yourself, and call prepare_booking, which asks for the next one.)"
+    )
+
+
+CALL_AGAIN = "The caller has been asked to type the phone number. When they have, call this again."
 NEXT = "The summary has been read to the caller. When they agree, call confirm_change."
 ELSE = "Is there anything else I can help with?"
 REFUSED = re.compile(r"(?i)\s*(no|nope|nah|wait|stop|hold on|not yet|don't)\b")
 AGREED = re.compile(
-    r"(?i)\b(yes|yeah|yep|right|correct|perfect|fine|good|great|sure|please|go ahead|book it|do it|okay|ok"
-    r"|that works)\b"
+    r"(?i)\b(yes|yeah|yep|yup|ya|yea|right|correct|perfect|fine|good|great|sure|please|go ahead|book it|do it|okay|ok|okey"
+    r"|alright|works|exactly|absolutely|definitely|certainly|confirm(ed)?|agreed?|accurate|of course|no changes?"
+    r"|that's it|cancel it|move it|mm-?hmm|uh-?huh)\b"
 )
 
 
@@ -329,25 +393,35 @@ def prepare_booking(a: PrepareBooking, c: CallState) -> ToolResult:
     booking.hold(c.id, f.doctor_id, f.start)
 
     # Models sometimes fill in a missing detail with an invented one. Keep only what the caller said.
+    before = f.missing()
     known = _verified_patients(c)
     name = " ".join((a.patient_name or "").split())
-    if " " in name and (said_name(c.said, name) or any(p["name"] == name for p in known)):
+    whole = " " in name or f.name_asked > 1
+    if name and whole and (said_name(c.said, name) or any(p["name"] == name for p in known)):
         f.name = name
-    phone = _digits(a.phone)
-    if phone and (said_phone(c.said, phone) or any(p["phone"] == phone for p in known)):
-        f.phone = phone
+    f.phone = _typed_phone(c, a.phone, f.since) or f.phone
     dob = a.date_of_birth
     if dob and (said_birth_date(c.said, dob) or any(p["dob"] == dob for p in known)):
         f.dob = _valid_birth_date(dob) or f.dob
     f.reason = _tidy_reason(a.reason) or f.reason
+    # Models also leave out details the caller did give, perhaps a few turns ago. Look for those.
+    if not (f.name and f.dob):
+        turns = c.said[f.since :]
+        if is_for_someone_else(turns):  # "My name is..." is then not the patient's.
+            turns = [t for t in turns if not re.search(r"(?i)\b(my name|i was born|my date of birth)\b", t)]
+        found = _details_in(turns)
+        f.name = f.name or found.get("name", "")
+        f.dob = f.dob or _valid_birth_date(found.get("dob", ""))
 
     if missing := f.missing():
         c.pending = None
         ask = missing[0]
-        again = f.asked == ask
+        again = f.asked == ask and missing == before
         f.asked = ask
+        f.name_asked += ask == "name"
         c.asking = Asking("prepare_booking", ask, c.turn)
-        return ToolResult({"held": True, "still_missing": missing}, say=QUESTIONS[ask][again])
+        say = _ask_phone(c, "Thank you. Please type the phone number") if ask == "phone" else QUESTIONS[ask][again]
+        return ToolResult({"held": True, "still_missing": missing}, say=say)
     doctor, when = booking.get_doctor(f.doctor_id)["name"], say_when(f.start)
     c.pending = Pending(
         "booking", c.turn, doctor_id=f.doctor_id, start=f.start, name=f.name, phone=f.phone, dob=f.dob, reason=f.reason,
@@ -376,16 +450,15 @@ def verify_patient(a: VerifyPatient, c: CallState) -> ToolResult:
             {"verified": False, "next": "Too many attempts. Call transfer_to_staff or take a message."}
         )  # fmt: skip
     said = c.said[c.check_from :]
-    phone = _digits(a.phone)
-    if phone and said_phone(said, phone):
-        c.check_phone = phone
+    c.check_phone = _typed_phone(c, a.phone, c.check_from) or c.check_phone
     if a.date_of_birth and said_birth_date(said, a.date_of_birth):
         c.check_dob = _valid_birth_date(a.date_of_birth) or c.check_dob
+    c.check_dob = c.check_dob or _valid_birth_date(_details_in(said).get("dob", ""))
     if not c.check_phone:
         c.asking = Asking("verify_patient", "phone", c.turn)
         return ToolResult(
             {"verified": False, "still_missing": ["phone", "date_of_birth"]},
-            say="I can look that up. What's the phone number on your record?",
+            say=_ask_phone(c, "I can look that up. Please type the phone number on your record"),
         )
     if not c.check_dob:
         c.asking = Asking("verify_patient", "dob", c.turn)
@@ -404,7 +477,8 @@ def verify_patient(a: VerifyPatient, c: CallState) -> ToolResult:
         # Only what is said from now on counts, so the next try is not filled in from the first one.
         c.check_from = len(c.said)
         c.asking = Asking("verify_patient", "phone", c.turn)
-        say = f"I couldn't find a match for {tried}. Let's try once more. What's the phone number?"
+        ask = _ask_phone(c, "Let's try once more. Please type the phone number")
+        say = f"I couldn't find a match for {tried}. {ask}"
         return ToolResult({"verified": False}, say=say)
     c.verified += [p["id"] for p in people if p["id"] not in c.verified]
     _set_patient(c, people[0]["id"])
@@ -479,8 +553,13 @@ def confirm_change(a: NoArguments, c: CallState) -> ToolResult:
     # The model can't skip the read-back: the caller must have spoken since the summary was prepared.
     if p.turn >= c.turn:
         raise BookingError("The caller has not answered yet. Read the summary and ask first.")
-    if REFUSED.match(c.last_caller_text) and not AGREED.search(c.last_caller_text):
-        raise BookingError("The caller did not agree. Ask what to change.")
+    if not AGREED.search(c.last_caller_text.replace("’", "'")):
+        if REFUSED.match(c.last_caller_text):
+            raise BookingError("The caller did not agree. Ask what to change.")
+        # Models sometimes take any answer for a yes.
+        raise BookingError(
+            "The caller has not said yes yet. Reply to what they said, then ask if the details are right."
+        )
     if not p.heard:
         # They agreed over the summary. Ask once more, only about what they missed, and in fixed words: a model asks
         # differently each time, and may say it is booked when it is not.
@@ -513,7 +592,8 @@ def _confirm_booking(p: Pending, c: CallState) -> ToolResult:
     _set_patient(c, patient_id)
     when = say_when(v["start"])
     c.pending = None
-    c.form = Form()
+    c.form = Form(since=len(c.said))
+    c.asking = None
     c.actions.append(f"Booked {v['doctor']}, {when}")
     c.on_action("Appointment booked", f"{v['doctor']}, {when}. Reference {v['ref']}")
     return ToolResult(
@@ -528,7 +608,7 @@ class JoinWaitlist(BaseModel):
     to_date: DateText
     part_of_day: Part
     patient_name: str
-    phone: PhoneText
+    phone: TypedPhone = None
     date_of_birth: DateText
     reason: str
 
@@ -536,8 +616,13 @@ class JoinWaitlist(BaseModel):
 @tool("Add someone to the waiting list for a doctor. They get a text when a time opens.")
 def join_waitlist(a: JoinWaitlist, c: CallState) -> ToolResult:
     doctor = booking.get_doctor(a.doctor_id)
-    _must_be_said(c, booking.clean_phone(a.phone), booking.check_birth_date(a.date_of_birth))
-    patient_id = booking.find_or_add_patient(a.patient_name, a.phone, a.date_of_birth)
+    dob = booking.check_birth_date(a.date_of_birth)
+    if not said_birth_date(c.said, dob) and not any(p["dob"] == dob for p in _verified_patients(c)):
+        raise BookingError("The caller has not said that date of birth. Ask for the date of birth.")
+    phone = _typed_phone(c, a.phone)
+    if not phone:
+        return ToolResult({"done": False, "next": CALL_AGAIN}, say=_ask_phone(c))
+    patient_id = booking.find_or_add_patient(a.patient_name, phone, dob)
     booking.join_waitlist(
         patient_id=patient_id, doctor_id=a.doctor_id, from_date=a.from_date, to_date=a.to_date, part=a.part_of_day,
         reason=a.reason,
@@ -568,15 +653,16 @@ def request_refill(a: RequestRefill, c: CallState) -> ToolResult:
 
 class TakeMessage(BaseModel):
     name: str
-    phone: PhoneText
+    phone: TypedPhone = None
     message: str
     urgent: bool | None = None
 
 
 @tool("Leave a message or callback request for clinic staff.")
 def take_message(a: TakeMessage, c: CallState) -> ToolResult:
-    phone = booking.clean_phone(a.phone)
-    _must_be_said(c, phone)
+    phone = _typed_phone(c, a.phone)
+    if not phone:
+        return ToolResult({"done": False, "next": CALL_AGAIN}, say=_ask_phone(c))
     add_task(c.id, "callback", a.name, phone, a.message, bool(a.urgent))
     c.actions.append("Left a message for staff")
     c.on_action("Message taken", a.message)

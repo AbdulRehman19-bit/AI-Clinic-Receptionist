@@ -119,7 +119,8 @@ def said_name(turns: Sequence[str], name: str) -> bool:
 MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
 POLITE = regex.compile(
     r"\b(sure|okay|ok|yes|yeah|so|um+|uh+|well|please|thanks|thank you|of course|it is|it's|its|that is|that's|is|my"
-    r"|the|a|and|number|phone|date|birth|born|birthday|was|i|of|on|in|you can reach me at)\b"
+    r"|the|a|and|number|phone|date|birth|born|birthday|was|i|of|on|in|you can reach me at"
+    r"|patient's|patient|his|her|their|he|she|no|sorry|dob)\b"
 )
 NOT_NAMES = set(
     [
@@ -202,23 +203,46 @@ def read_phone(text: str) -> str | None:
     return digits if not _left_over(text) and 7 <= len(digits) <= 15 else None
 
 
+NUMERIC_DATE = regex.compile(r"(?<!\d)(\d{1,2})[/.-](\d{1,2})[/.-]((?:19|20)\d\d)(?!\d)")
+
+
 def read_birth_date(text: str) -> str | None:
     rest = _left_over(text)
+    m = NUMERIC_DATE.search(text)
+    if m and not rest and digits_in(text) == "".join(m.groups()):
+        # The month comes first, as in the US, unless it can't. The date is always read back with the month's name.
+        month, day = int(m[1]), int(m[2])
+        if month > 12:
+            month, day = day, month
+        return f"{m[3]}-{month:02}-{day:02}" if 1 <= month <= 12 and 1 <= day <= 31 else None
     if len(rest) != 1 or not regex.fullmatch(rf"({'|'.join(MONTHS)})[a-z]*", rest[0]):
         return None
     m = regex.fullmatch(r"([0-9]{1,2})((?:19|20)[0-9][0-9])", digits_in(text))
     return f"{m[2]}-{MONTHS.index(rest[0][:3]) + 1:02}-{int(m[1]):02}" if m else None
 
 
+NAME_LABEL = (
+    r"((my|the|his|her|their|our) )?(patient(['’]?s)? )?((full|complete|first and last) )?name"
+    r"( of (the |my )?(patient|son|daughter|child|wife|husband|mother|father))? is"
+)
 NAME_INTRO = regex.compile(
     r"(?i)^((yes|yeah|sure|okay|um|uh|hi)[,.]? )*"
-    r"((my|the|his|her|their) (full )?name is|it's|it is|this is|that's|i'm|i am) "
+    rf"({NAME_LABEL}|it's|it is|this is|that's|i'm|i am) "
 )
 
 
 def read_name(text: str) -> str | None:
+    return _read_name(text, 2)
+
+
+def read_single_name(text: str) -> str | None:
+    """Some people have only one name. Good enough once they have been asked for the full one twice."""
+    return _read_name(regex.sub(r"(?i)\b(just|only)\b ?", "", text).strip(), 1)
+
+
+def _read_name(text: str, at_least: int) -> str | None:
     words = NAME_INTRO.sub("", regex.sub(r"[.,!]+\Z", "", text.strip())).split()
-    if not 2 <= len(words) <= 4:
+    if not at_least <= len(words) <= 4:
         return None
     good = all(
         regex.fullmatch(r"\p{Lu}[\p{L}'’-]*\.?", w) and w.lower().removesuffix(".") not in NOT_NAMES for w in words
@@ -238,6 +262,46 @@ def read_reason(text: str) -> str | None:
     if "?" in t or not 2 <= len(t.split()) <= 25 or NOT_A_REASON.search(t):
         return None
     return t
+
+
+LABEL = r"(?:(?:my|the|his|her|their|our)\s+)?(?:patient(?:['’]?s)?\s+)?(?:full\s+)?(?:name|date|birth|dob|born|phone|number)\b"
+BETWEEN_DETAILS = regex.compile(rf"(?i)[.;]\s+|,?\s+and\s+(?={LABEL}|(?:i|he|she) was born)|,\s+(?={LABEL}|born)")
+NAME_THEN_MORE = regex.compile(
+    rf"\b(?i:{NAME_LABEL.replace('(', '(?:')}) (\p{{Lu}}[\p{{L}}'’-]+(?: \p{{Lu}}[\p{{L}}'’-]+){{1,3}})"
+)
+SOMEONE_ELSE = regex.compile(
+    r"(?i)\bmy (son|daughter|child|kid|baby|wife|husband|mother|father|mom|mum|dad|brother|sister|friend|parents?)\b"
+)
+
+
+def read_details(text: str, asked: str | None = None) -> tuple[dict[str, str], bool]:
+    """The name, phone number and birth date in one answer, in any order, and whether that was all of it.
+
+    "The full name is John Smith, and the date of birth is 12th of January 2004" holds two. A name counts only when it
+    is introduced as one, or was just asked for.
+    """
+    found: dict[str, str] = {}
+    only = True
+    for part in BETWEEN_DETAILS.split(text):
+        part = part.strip()
+        if not part:
+            continue
+        if born := read_birth_date(part):
+            found["dob"] = born
+        elif phone := read_phone(part):
+            found["phone"] = phone
+        elif (asked == "name" or regex.search(rf"(?i)\b{NAME_LABEL}\b", part)) and (name := read_name(part)):
+            found["name"] = name
+        elif m := NAME_THEN_MORE.search(part):
+            found["name"] = m[1]
+            only = False
+        elif _left_over(part) or digits_in(part):
+            only = False
+    return found, only and bool(found)
+
+
+def is_for_someone_else(turns: Sequence[str]) -> bool:
+    return any(SOMEONE_ELSE.search(t) for t in turns)
 
 
 YES = (

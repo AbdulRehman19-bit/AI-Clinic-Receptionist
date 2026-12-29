@@ -25,6 +25,10 @@ def _words_of(text: str) -> list[str]:
     return [NUMBER.get(w, w) for w in WORD.findall(_straight_quotes(text.lower()))]
 
 
+def count_words(text: str) -> int:
+    return len(WORD.findall(_straight_quotes(text)))
+
+
 def _same(heard: str, said: str, last: bool) -> bool:
     """The same word, allowing for a word that is still being heard and small mishearings."""
     if heard == said:
@@ -50,31 +54,25 @@ def split_echo(heard: str, said: str) -> Split:
     s = _words_of(said)
     count = len(h)
     best_matched = best_end = 0
-    for start in range(len(s) if h else 0):
-        begins = _same(h[0], s[start], count == 1) or (count > 1 and _same(h[1], s[start], count == 2))
-        if not begins:
-            continue
-        at = start
-        matched = end = missed = 0
-        for i, word in enumerate(h):
-            # After a few misheard words, look further ahead, but only for a word that is long enough to be sure of.
-            reach = min(len(s), at + 4 + missed * 2)
-            hit = next(
-                (
-                    j for j in range(at, reach)
-                    if _same(word, s[j], i == count - 1) and (missed < 2 or len(word) >= 4)
-                ),
-                None,
-            )  # fmt: skip
-            if hit is None:
-                missed += 1
+    # The pairs of matching words so far, each with the longest run of matches that ends there.
+    runs: list[tuple[int, int, int]] = []
+    for i, word in enumerate(h):
+        found = []
+        for j, own in enumerate(s):
+            if not _same(word, own, i == count - 1):
                 continue
-            at = hit + 1
-            matched += 1
-            end = i + 1
-            missed = 0
+            longest = 1 if i < 2 else 0
+            for before, at, length in runs:
+                missed = i - before - 1
+                # After a few misheard words, look further ahead, but only for a word long enough to be sure of.
+                if at < j <= at + 4 + missed * 2 and (missed < 2 or len(word) >= 4):
+                    longest = max(longest, length + 1)
+            if longest:
+                found.append((i, j, longest))
+        runs += found
+        matched = max((x[2] for x in found), default=0)
         if matched > best_matched:
-            best_matched, best_end = matched, end
+            best_matched, best_end = matched, i + 1
     # A few words in common is normal conversation; most of them in the same order is not.
     if best_matched < best_end * 0.6:
         best_matched = best_end = 0
@@ -123,3 +121,83 @@ class Loudness:
 
     def __str__(self) -> str:
         return f"level {self._peak(12):.0f} of {self._usual:.0f}"
+
+
+FRAME_MS = 20
+WINDOW = 150  # 3 seconds of frames
+MAX_LAG = 45  # Her voice reaches the microphone at most 0.9 seconds later.
+DRIFT = 12  # How far, in frames, the page's reports of what it has played may be behind.
+
+
+def _levels(samples: np.ndarray, size: int) -> list[float]:
+    whole = samples[: len(samples) // size * size].reshape(-1, size).astype(np.float64)
+    return [float(x) for x in np.sqrt(np.mean(whole**2, axis=1))]
+
+
+class Leak:
+    """Is the receptionist's voice really in the microphone? Compares how the two rise and fall.
+
+    Words alone can't tell: callers repeat hers all the time, as in "yes, tomorrow at 2 PM". In real calls, an echo
+    scored 0.85 or more, and a clean microphone never above 0.65.
+    """
+
+    def __init__(self) -> None:
+        # The levels of the reply being played, and how far into it we are.
+        self._reply: list[float] = []
+        self._generation = -1
+        self._at = 0
+        self._her: deque[float] = deque([0.0] * (WINDOW + MAX_LAG), maxlen=WINDOW + MAX_LAG)
+        self._mic: deque[float] = deque([0.0] * WINDOW, maxlen=WINDOW)
+        self._her_rest = self._mic_rest = np.zeros(0, "<i2")
+        self._frames = 0
+        # The last 30 seconds of her speaking. An echo is lost for a while when both talk at once, so it is remembered.
+        self._scores: deque[float] = deque(maxlen=60)
+
+    def will_play(self, generation: int, pcm: bytes) -> None:
+        """Her sound, at 24 kHz, as it is sent to the caller."""
+        if generation != self._generation:
+            self._generation, self._at = generation, 0
+            self._reply.clear()
+            self._her_rest = np.zeros(0, "<i2")
+        samples = np.concatenate([self._her_rest, np.frombuffer(pcm, "<i2", count=len(pcm) // 2)])
+        size = 24 * FRAME_MS
+        self._reply.extend(_levels(samples, size))
+        self._her_rest = samples[len(samples) // size * size :]
+
+    def _playing_now(self, played_ms: float | None) -> float:
+        """How loud she is at this moment. Follows the page's reports, so a stutter in her sound doesn't throw it off."""
+        if played_ms is None:
+            return 0.0
+        reported = int(played_ms / FRAME_MS)
+        self._at = max(self._at, reported - DRIFT)
+        if self._at >= min(len(self._reply), reported + DRIFT):
+            return 0.0
+        self._at += 1
+        return self._reply[self._at - 1]
+
+    def heard(self, pcm: bytes, played_ms: float | None) -> None:
+        """Sound from the microphone, at 16 kHz, and how much of her reply has been played, if she is speaking."""
+        samples = np.concatenate([self._mic_rest, np.frombuffer(pcm, "<i2", count=len(pcm) // 2)])
+        size = 16 * FRAME_MS
+        self._mic_rest = samples[len(samples) // size * size :]
+        for level in _levels(samples, size):
+            self._mic.append(level)
+            self._her.append(self._playing_now(played_ms))
+            self._frames += 1
+            if self._frames % 25 == 0:
+                self._compare()
+
+    def _compare(self) -> None:
+        her, mic = np.array(self._her), np.array(self._mic)
+        if self._frames < WINDOW or np.mean(her[MAX_LAG:] > 150) < 0.5:
+            return
+        mic -= mic.mean()
+        shifted = np.lib.stride_tricks.sliding_window_view(her, WINDOW)
+        shifted = shifted - shifted.mean(axis=1, keepdims=True)
+        size = np.sqrt(np.sum(shifted**2, axis=1) * np.sum(mic**2))
+        self._scores.append(float(np.max(shifted @ mic / np.maximum(size, 1e-9))) if size.any() else 0.0)
+
+    @property
+    def verdict(self) -> bool | None:
+        """None until enough of her voice has been played to know."""
+        return max(self._scores) >= 0.7 if len(self._scores) >= 4 else None

@@ -18,16 +18,25 @@ from .channel import BrowserSocket, to_json
 from .clinic_time import now_local
 from .config import config
 from .db import fetch_all, fetch_one, insert, run, settings
-from .echo import Loudness, is_clear_word, split_echo
+from .echo import Leak, Loudness, count_words, is_clear_word, split_echo
 from .heard import is_farewell, is_half_answer, is_still_agreeing, said_yes
 from .llm import Answer, Message, Request, ask, llm_ready, warm_up
-from .prompt import emergency_line, greeting, system_prompt
+from .prompt import NO_ANSWER, STILL_THERE, emergency_line, greeting, system_prompt
 from .recorder import Recorder
 from .safety import is_emergency, is_filler, is_listening_noise
-from .speech import Stt, Tts
+from .saved_voice import saved_sound
+from .speech import MS_PER_LETTER, Stt, Tts
 from .text import Chunker, for_reading
 from .timers import Timer, ms
-from .tools import CallState, add_task, quick_answer, raise_emergency, run_tool, tool_definitions
+from .tools import (
+    CallState,
+    add_task,
+    progress_note,
+    quick_answer,
+    raise_emergency,
+    run_tool,
+    tool_definitions,
+)
 
 log = logging.getLogger("call")
 
@@ -90,6 +99,9 @@ LEAD_INS = ["Let me check.", "One moment.", "Let me look."]
 HALF_ANSWER_MS = 2200
 # How long the words must have been on the screen before a typed answer counts as an answer to all of them.
 READING_MS = 1000
+# Typing a number takes longer than answering a question.
+TYPING_PATIENCE = 4
+ASKS_FOR_PHONE = re.compile(r"(?i)\b(phone|mobile|contact|callback) number\b[^.?!]*\?\s*\Z")
 ASKS_FOR_DETAILS = re.compile(r"(?i)\b(phone|number|birth|spell|digit)[^.?!]*\?\s*\Z")
 OUTCOMES = [
     ("Booked", "booked"), ("Moved", "moved"), ("Cancelled", "cancelled"), ("Spoke to", "transferred"),
@@ -133,6 +145,10 @@ class CallSession:
         self._loudness = Loudness()
         # The microphone picks up the receptionist's own voice.
         self._echo = False
+        self._leak = Leak()
+        # The browser's own voice is speaking, whose sound never passes through here.
+        self._browser_voice = False
+        self._box_shown: tuple[bool, str] = (False, "")
         # When her voice was last playing, and whether the current turn began then.
         self._last_sound = -10_000.0
         self._overlapping = False
@@ -225,6 +241,8 @@ class CallSession:
         if self._stt:
             self._stt.send(pcm)
         self._loudness.add(pcm)
+        r = self._reply
+        self._leak.heard(pcm, r.played_ms if r and r.audible and not self._paused else None)
         if self._reply and self._reply.audible and not self._paused:
             self._last_sound = ms()
         if self._recorder:
@@ -241,6 +259,13 @@ class CallSession:
             text = m.get("text")
             if isinstance(text, str) and text.strip():
                 self._on_caller_turn(text.strip()[:500], 0, typed=True)
+        elif kind == "phone":
+            digits = re.sub(r"[^0-9]", "", str(m.get("text", "")))
+            if 7 <= len(digits) <= 15:
+                self._on_phone_typed(digits)
+        elif kind == "typing":
+            self._quiet_count = 0
+            self._wait_for_caller()
         elif kind == "hangup":
             self.end()
         elif r and m.get("gen") == r.generation:
@@ -250,6 +275,20 @@ class CallSession:
                 r.played_ms = m["ms"]
             elif kind == "done" and r.all_audio:
                 self._on_heard(r)
+
+    def _on_phone_typed(self, digits: str) -> None:
+        asking = self._call.asking
+        if asking and asking.detail == "phone":
+            asking.turn = self._call.turn  # However much was said since, this is the answer.
+        self._on_caller_turn(digits, 0, typed=True)
+
+    def _show_phone_box(self) -> None:
+        """Opens, fills in or closes the box for the phone number on the call page."""
+        c = self._call
+        wanted = (c.phone_box and self.state not in ("staff", "ended"), c.phone_guess)
+        if wanted != self._box_shown:
+            self._box_shown = wanted
+            self._send(t="phone_box", open=wanted[0], value=wanted[1])
 
     # ---- The caller speaks
 
@@ -266,6 +305,14 @@ class CallSession:
         self._overlapping = self._overlapping or audible
         if not self._overlapping:
             return text
+        leaking = None if self._browser_voice else self._leak.verdict
+        if leaking is False:
+            # Her voice is not in the microphone, so every word is the caller's, even the ones she just said.
+            self._echo = False
+            stray = count_words(text) < 3 and not is_clear_word(text)
+            if stray and audible and not finished and not self._call.turn:
+                return None
+            return None if audible and self._loudness.is_background() else text
         echo = split_echo(text, f"{self._last_said} {self._played_so_far()}")
         all_echo = echo.matched > 0 and echo.matched == echo.total
         if echo.matched >= (4 if self._call.turn else 2):
@@ -274,7 +321,7 @@ class CallSession:
         if all_echo and not self._call.turn:
             self._echo = self._echo or finished
             return None
-        few = len(text.split()) < 3 and not is_clear_word(text)
+        few = count_words(text) < 3 and not is_clear_word(text)
         if few and audible and not finished and (self._echo or not self._call.turn):
             return None
         if not self._echo:
@@ -286,7 +333,7 @@ class CallSession:
             return None
         # A word or two left over is usually her voice misheard, unless it is plainly an answer.
         plain_answer = is_clear_word(rest) and not rest[0].isdigit()
-        if len(rest.split()) < 3 and not plain_answer and (audible or not finished):
+        if count_words(rest) < 3 and not plain_answer and (audible or not finished):
             return None
         return None if audible and self._loudness.is_background() else echo.rest
 
@@ -346,7 +393,7 @@ class CallSession:
         if not r or self._is_polite(text):
             return
         # One stray word only pauses her. It takes a clear one, or a few, to make her stop.
-        if not r.audible or is_clear_word(text) or len(text.split()) > 2:
+        if not r.audible or is_clear_word(text) or count_words(text) > 2:
             if config.timing:
                 print(
                     f'          [{self.id[:4]} cut by "{text}", heard "{heard}", echo {self._echo}, {self._loudness}]'
@@ -414,7 +461,7 @@ class CallSession:
         text = self._with_half(heard)
         self._half = ""
         busy = self._busy_with_person()
-        if not complete and not self._reply and not busy and is_half_answer(text, self._last_said):
+        if not (complete or typed or self._reply or busy) and is_half_answer(text, self._last_said):
             self._drop_draft()
             self._half = text
             self._send(t="partial", text=text)
@@ -442,6 +489,8 @@ class CallSession:
         c = self._call
         c.turn += 1
         c.last_caller_text = text
+        if typed:
+            c.typed.add(len(c.said))
         c.said.append(text)
         self._add_line("caller", text)
 
@@ -509,6 +558,11 @@ class CallSession:
                     self._lead_in += 1
             await r.committed.wait()
             self._failures = 0
+            if ASKS_FOR_PHONE.search(r.spoken) and not self._call.phone_box:
+                # The model asked in its own words.
+                self._call.phone_box = True
+                self._show_phone_box()
+                self._speak(r, "You can type it in the box on your screen.")
             if not r.spoken.strip():
                 self._speak(r, "Sorry, I didn't catch that. Could you say it again?")
             self._finish_speaking(r)
@@ -548,6 +602,9 @@ class CallSession:
             return True
 
         messages = [*self._history, *r.messages]
+        note = progress_note(self._call)
+        if note and messages[-1]["role"] == "user":
+            messages[-1] = {"role": "user", "content": f"{messages[-1]['content']}\n{note}"}
         answer = await ask(Request(self._system, messages, tool_definitions, on_text, on_restart))
         if not r.stopped:
             chunker.end()
@@ -569,7 +626,8 @@ class CallSession:
                 last = True
             if done.then == "transfer":
                 r.then = self._ring
-            elif done.then == "end":
+            self._show_phone_box()
+            if done.then == "end":
                 if not r.spoken:
                     self._speak(r, "Thank you for calling. Goodbye.")
                 r.then = self.end
@@ -608,12 +666,7 @@ class CallSession:
                 self._tts.speak(r.generation, text)
                 self._tts.flush(r.generation, False)
             return
-        r.spoken += text
-        if r.line_id is None:
-            r.line_id = self._add_line("agent", r.spoken.strip())
-        else:
-            self._change_line(r.line_id, r.spoken.strip())
-        r.shown_at = ms()
+        self._show(r, text)
         r.pieces += 1
         if r.pieces > 1:
             self._tts.speak(r.generation, text)
@@ -622,6 +675,15 @@ class CallSession:
             # Flush the first piece so sound starts now instead of when the reply is complete.
             if self._tts.can_flush_early():
                 self._tts.flush(r.generation, False)
+
+    def _show(self, r: Reply, text: str) -> None:
+        r.first_token = r.first_token or ms()
+        r.spoken += text
+        if r.line_id is None:
+            r.line_id = self._add_line("agent", r.spoken.strip())
+        else:
+            self._change_line(r.line_id, r.spoken.strip())
+        r.shown_at = ms()
 
     def _finish_speaking(self, r: Reply) -> None:
         r.all_sent = True
@@ -642,6 +704,14 @@ class CallSession:
         r.silence = silence
         r.messages.append({"role": "assistant", "content": text})
         self._reply = r
+        sound = saved_sound(text)
+        if sound:
+            self._show(r, text)
+            r.all_sent = True
+            for at in range(0, len(sound), 9600):  # 0.2 seconds each.
+                self.on_audio(r.generation, sound[at : at + 9600])
+            self.on_all_audio(r.generation)
+            return
         self._speak(r, text)
         self._finish_speaking(r)
 
@@ -655,8 +725,10 @@ class CallSession:
         if not r or r.generation != generation:
             return
         r.first_audio = r.first_audio or ms()
+        self._browser_voice = False
         r.audio_ms += len(pcm) / 48
         self._client.send_audio(generation, 24000, pcm)
+        self._leak.will_play(generation, pcm)
         if self._recorder:
             self._recorder.clinic(pcm, 24000)
 
@@ -673,10 +745,14 @@ class CallSession:
         # A draft can't be voiced ahead by the browser; forget it was tried and speak normally later.
         if self._draft and self._draft.generation == generation:
             self._draft.voiced_early = False
+            self._draft.held_audio.clear()
             return
         r = self._reply
         if r and r.generation == generation:
-            r.audio_ms += len(text) * 65
+            if not self._browser_voice:
+                self._browser_voice = True
+                self._send(t="notice", text="Your internet connection is weak, so the voice may change.")
+            r.audio_ms += len(text) * MS_PER_LETTER
             self._send(t="say_local", gen=generation, text=text)
 
     def _on_playing(self, r: Reply) -> None:
@@ -706,7 +782,7 @@ class CallSession:
             r.then()
             return
         if self._stt:
-            self._stt.wait_longer(ASKS_FOR_DETAILS.search(r.spoken) is not None)
+            self._stt.wait_longer(self._call.phone_box or ASKS_FOR_DETAILS.search(r.spoken) is not None)
         self._set_state("listening")
         self._wait_for_caller()
 
@@ -758,16 +834,18 @@ class CallSession:
         self._quiet_timer.stop()
         if self._reply or self._busy_with_person():
             return
-        self._quiet_timer.start(config.silence_ms * (1 if self.mic else 5), self._on_quiet)
+        patience = TYPING_PATIENCE if self._call.phone_box else 1
+        self._quiet_timer.start(config.silence_ms * patience * (1 if self.mic else 5), self._on_quiet)
 
     def _on_quiet(self) -> None:
         if self._reply or self._draft or self._busy_with_person():
             return
         self._quiet_count += 1
         if self._quiet_count == 1:
-            self._say_fixed("Are you still there?")
+            box = " The box for your phone number is on the screen." if self._call.phone_box else ""
+            self._say_fixed(f"{STILL_THERE}{box}")
         else:
-            self._say_fixed("I can't hear anything, so I'll hang up now. Please call again. Goodbye.", self.end)
+            self._say_fixed(NO_ANSWER, self.end)
 
     # ---- A person takes the call
 
@@ -797,6 +875,7 @@ class CallSession:
         self._interrupt()
         self._staff = desk
         self._set_state("staff")
+        self._show_phone_box()
         self._add_line("note", f"{desk.name} joined the call")
         self._call.actions.append(f"Spoke to {desk.name}")
         return True
