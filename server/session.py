@@ -19,7 +19,7 @@ from .clinic_time import now_local
 from .config import config
 from .db import fetch_all, fetch_one, insert, run, settings
 from .echo import Loudness, is_clear_word, split_echo
-from .heard import is_farewell, is_half_answer
+from .heard import is_farewell, is_half_answer, is_still_agreeing, said_yes
 from .llm import Answer, Message, Request, ask, llm_ready, warm_up
 from .prompt import emergency_line, greeting, system_prompt
 from .recorder import Recorder
@@ -60,9 +60,13 @@ class Reply:
     all_sent: bool = False
     all_audio: bool = False
     line_id: int | None = None
+    # When its latest words appeared on the caller's screen.
+    shown_at: float = 0
     then: Callable[[], None] | None = None
     # This is the goodbye.
     closing: bool = False
+    # This says that a change has been made.
+    settled: bool = False
     end_of_turn: float = 0
     silence: float = 0
     first_token: float = 0
@@ -84,6 +88,8 @@ SLOW_TOOLS = {"check_availability", "verify_patient"}
 LEAD_INS = ["Let me check.", "One moment.", "Let me look."]
 # How long to wait for the rest of a date or phone number.
 HALF_ANSWER_MS = 2200
+# How long the words must have been on the screen before a typed answer counts as an answer to all of them.
+READING_MS = 1000
 ASKS_FOR_DETAILS = re.compile(r"(?i)\b(phone|number|birth|spell|digit)[^.?!]*\?\s*\Z")
 OUTCOMES = [
     ("Booked", "booked"), ("Moved", "moved"), ("Cancelled", "cancelled"), ("Spoke to", "transferred"),
@@ -234,7 +240,7 @@ class CallSession:
         if kind == "text":
             text = m.get("text")
             if isinstance(text, str) and text.strip():
-                self._on_caller_turn(text.strip()[:500], 0)
+                self._on_caller_turn(text.strip()[:500], 0, typed=True)
         elif kind == "hangup":
             self.end()
         elif r and m.get("gen") == r.generation:
@@ -348,9 +354,17 @@ class CallSession:
             self._interrupt()
 
     def _is_polite(self, text: str) -> bool:
-        """Words that don't ask her to stop: "mm-hm", or "thank you, bye" over her own goodbye."""
-        closing = self._reply is not None and self._reply.closing
-        return is_listening_noise(text) or (closing and is_farewell(text))
+        """Words that don't ask her to stop: "mm-hm", "thank you, bye" over her own goodbye, or the rest of
+        "yes... that is right" over "You're booked", which would otherwise never be heard."""
+        r = self._reply
+        if is_listening_noise(text) or not r:
+            return is_listening_noise(text)
+        p = self._call.pending
+        # Also while the change is still being made. Not when she has had to ask again: then a yes is an answer.
+        agreed = r.settled or (p is not None and not p.again and said_yes(r.user or ""))
+        if agreed and self._share_played(r, 0.015) < 0.7 and is_still_agreeing(text):
+            return True
+        return r.closing and is_farewell(text)
 
     def _unpause(self) -> None:
         self._pause_timer.stop()
@@ -393,7 +407,7 @@ class CallSession:
             return text
         return f"{re.sub(r'[.,!?]+$', '', self._half)} {'' if is_filler(text) else text}".strip()
 
-    def _on_caller_turn(self, heard: str, silence: float, complete: bool = False) -> None:
+    def _on_caller_turn(self, heard: str, silence: float, complete: bool = False, typed: bool = False) -> None:
         if self.state == "ended":
             return
         self._half_timer.stop()
@@ -414,14 +428,15 @@ class CallSession:
             if not is_filler(text):
                 self._add_line("caller", text)
             return
-        if self._reply and self._is_polite(text):
+        # Nobody types "right" just to show they are listening.
+        if self._reply and self._is_polite(text) and (self._reply.closing or not typed):
             self._unpause()
             return
         if is_filler(text):
             self._drop_draft()
             self._wait_for_caller()
             return
-        self._interrupt()
+        self._interrupt(typed)
         self._quiet_timer.stop()
         self._quiet_count = 0
         c = self._call
@@ -545,6 +560,7 @@ class CallSession:
             self._call.answering = r.user or ""
             done = run_tool(call["function"]["name"], call["function"]["arguments"], self._call)
             r.messages.append({"role": "tool", "tool_call_id": call["id"], "content": to_json(done.result)})
+            r.settled = r.settled or (call["function"]["name"] == "confirm_change" and done.result.get("done") is True)
             if done.say:
                 r.step_start = len(r.spoken)
                 gap = " " if r.spoken and not r.spoken[-1].isspace() else ""
@@ -597,6 +613,7 @@ class CallSession:
             r.line_id = self._add_line("agent", r.spoken.strip())
         else:
             self._change_line(r.line_id, r.spoken.strip())
+        r.shown_at = ms()
         r.pieces += 1
         if r.pieces > 1:
             self._tts.speak(r.generation, text)
@@ -681,8 +698,7 @@ class CallSession:
             return
         r.timer.stop()
         self._history += r.messages
-        if self._call.pending:
-            self._call.pending.heard = True
+        self._listened(r, len(r.spoken))
         self._reply = None
         self._unpause()
         self._last_said = r.spoken
@@ -694,8 +710,14 @@ class CallSession:
         self._set_state("listening")
         self._wait_for_caller()
 
-    def _interrupt(self) -> None:
-        """Stop talking and remember only what the caller actually heard."""
+    def _listened(self, r: Reply, heard_to: int) -> None:
+        """Notes how much of a change's summary the caller heard. Hearing some other sentence doesn't count."""
+        p = self._call.pending
+        if p and p.turn == self._call.turn and r.user is not None:
+            p.listened(r.spoken[:heard_to], heard_to / max(1, len(r.spoken)))
+
+    def _interrupt(self, typed: bool = False) -> None:
+        """Stop talking and remember only what the caller actually heard, or read if they typed their answer."""
         r = self._reply
         if not r:
             return
@@ -711,12 +733,12 @@ class CallSession:
 
         length = len(r.spoken)
         heard_to = min(length, round(length * self._share_played(r, 0.015)))
+        if typed and r.all_sent and ms() - r.shown_at >= READING_MS:
+            heard_to = length
         if heard_to < length:
             heard_to = max(0, r.spoken.rfind(" ", 0, heard_to + 1))
         cut_off = heard_to < len(r.spoken.rstrip())
-        # People often say "yes" just before the end, which is fine. Agreeing after a few words is not.
-        if self._call.pending and heard_to >= length * 0.7:
-            self._call.pending.heard = True
+        self._listened(r, heard_to)
         if r.line_id is not None and cut_off:
             heard = r.spoken[:heard_to].strip()
             self._change_line(r.line_id, f"{heard}..." if heard else "(interrupted)")

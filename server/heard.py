@@ -248,11 +248,18 @@ YES_ONLY = regex.compile(
 )
 
 
+def _plain(text: str) -> str:
+    return " ".join(regex.sub(r"[^a-z' ]", " ", text.lower()).split())
+
+
 def said_yes(text: str) -> bool:
-    t = " ".join(regex.sub(r"[^a-z' ]", " ", text.lower()).split())
-    if "?" in text or not regex.search(rf"\b({YES})\b", t):
-        return False
-    return not YES_ONLY.sub("", t).strip()
+    return is_still_agreeing(text) and regex.search(rf"\b({YES})\b", _plain(text)) is not None
+
+
+def is_still_agreeing(text: str) -> bool:
+    """Nothing but words of agreement so far, such as the "that is" of "that is right"."""
+    t = _plain(text)
+    return bool(t) and "?" not in text and not YES_ONLY.sub("", t).strip()
 
 
 def is_half_answer(text: str, question: str) -> bool:
@@ -299,7 +306,7 @@ def is_goodbye(text: str) -> bool:
 PROBLEMS = [
     (r"\b(my|our) (son|daughter|child|baby|kid|toddler|little (boy|girl))\b", r"child|paed|pediat"),
     (
-        r"\b(knees?|back pain|back hurts|shoulders?|elbows?|ankles?|wrists?|hips?|joints?|sprain(ed)?|fractures?)\b",
+        r"\b(bones?|knees?|back pain|back hurts|my (back|neck)|shoulders?|elbows?|ankles?|wrists?|hips?|joints?|sprain(ed)?|fractures?)\b",
         r"bone|joint|orthop",
     ),
     (r"\b(rash(es)?|acne|moles?|eczema|skin)\b", r"skin|derma"),

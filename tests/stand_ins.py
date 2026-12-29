@@ -208,7 +208,7 @@ class Caller:
         self.gen = 0
         self.audio = 0
         self.ear: ServerConnection
-        self._seen: set[int] = set()
+        self._sound: dict[int, int] = {}
         self._reader = asyncio.create_task(self._read())
 
     async def _read(self) -> None:
@@ -217,8 +217,9 @@ class Caller:
                 if isinstance(data, bytes):
                     self.gen = int.from_bytes(data[:4], "little")
                     self.audio += len(data) - 8
-                    if self.gen not in self._seen:
-                        self._seen.add(self.gen)
+                    new = self.gen not in self._sound
+                    self._sound[self.gen] = self._sound.get(self.gen, 0) + len(data) - 8
+                    if new:
                         await self.send(t="playing", gen=self.gen)
                     continue
                 m = json.loads(data)
@@ -251,6 +252,10 @@ class Caller:
     def last(self) -> str:
         """The receptionist's last words."""
         return (self.agent() or [""])[-1]
+
+    def played_ms(self, gen: int) -> float:
+        """How long the sound of one reply is, at 24,000 samples a second."""
+        return self._sound[gen] / 48
 
     def got(self, kind: str, **values: Any) -> bool:
         return any(e["t"] == kind and all(e.get(k) == v for k, v in values.items()) for e in self.events)

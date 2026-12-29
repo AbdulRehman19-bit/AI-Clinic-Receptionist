@@ -18,7 +18,7 @@ from server.db import Row, fetch_one
 from server.llm import unpause_all
 from server.tools import CallState, run_tool
 
-from .stand_ins import Clinic, Messages, Says, call_page, until
+from .stand_ins import Caller, Clinic, Messages, Says, call_page, until
 
 # What a caller says to give the details below.
 DETAILS = "Book me in please. Maria Lopez, 555 0190, born May 5th 1985"
@@ -194,28 +194,124 @@ async def test_no_never_confirms_but_no_that_is_fine_does(clinic: Clinic) -> Non
     await until("booked", lambda: booked(d["start"]))
 
 
-async def test_agreeing_before_hearing_the_details_does_not_book(clinic: Clinic) -> None:
+async def _hears(c: Caller, share: float) -> None:
+    """Plays only part of what she is saying."""
+    await until("her words", lambda: c.state == "speaking" and c.got("audio_end", gen=c.gen))
+    await c.send(t="pos", gen=c.gen, ms=round(c.played_ms(c.gen) * share))
+    await asyncio.sleep(0.03)
+
+
+@pytest.mark.parametrize("answer", ["yes", "right"])
+async def test_a_typed_yes_counts_because_the_details_are_on_the_screen(clinic: Clinic, answer: str) -> None:
     d = details()
-    refusals: list[str] = []
+    clinic.think(lambda m: uses(("prepare_booking", d)))
+    c = await call_page(clinic.port, mic=False)
+    clinic.calls.append(c)
+    await c.answered("How can I help")
+    c.slow = True
+    await c.send(t="text", text=DETAILS)
+    await _hears(c, 0.2)
+    await asyncio.sleep(1.1)
+    used = len(clinic.ai.requests)
+    await c.send(t="text", text=answer)
+    await until("booked", lambda: booked(d["start"]))
+    assert len(clinic.ai.requests) == used, "a plain yes needs no model"
+    assert sum("right?" in x for x in c.agent()) == 1, c.agent()
+    assert not any(x.endswith("...") for x in c.agent()), "the caller read all of it"
+
+
+async def test_a_time_chosen_without_naming_the_doctor_is_held_with_the_right_one(clinic: Clinic) -> None:
+    def brain(m: Messages) -> Says:
+        if "knee" in last_user(m):
+            t = last_tool(m)
+            return Says("Does the first one suit you?") if t else uses(("check_availability", {"doctor_id": 4}))
+        return uses(("prepare_booking", {"start": find_slots(doctor_id=4)[0].start}))
+
+    clinic.think(brain)
+    c = await clinic.call()
+    await c.say("I'd like to see someone about my knee")
+    await c.answered("suit you")
+    await c.say("The first one works for me")
+    await c.answered("full name")
+    assert fetch_one("SELECT doctor_id FROM holds") == {"doctor_id": 4}
+
+
+async def test_a_typed_yes_sent_before_the_details_could_be_read_is_checked(clinic: Clinic) -> None:
+    d = details()
+    clinic.think(lambda m: uses(("prepare_booking", d)))
+    c = await call_page(clinic.port, mic=False)
+    clinic.calls.append(c)
+    await c.answered("How can I help")
+    c.slow = True
+    await c.send(t="text", text=DETAILS)
+    await _hears(c, 0.05)
+    await c.send(t="text", text="yes")
+    await c.answered(r"^That's .* Is that right", listening=False)
+    assert not booked(d["start"])
+
+
+@pytest.mark.parametrize(
+    ("share", "question"), [(0.3, r"^That's .* with Dr\. Sara Ahmed"), (0.65, r"^And the phone is 555 0190")]
+)
+async def test_an_early_yes_gets_one_short_check_and_never_a_second(
+    clinic: Clinic, share: float, question: str
+) -> None:
+    d = details()
+    clinic.think(lambda m: uses(("prepare_booking", d)))
+    c = await clinic.call()
+    c.slow = True
+    await c.say(DETAILS)
+    await _hears(c, share)
+    used = len(clinic.ai.requests)
+    await c.say("yes")
+    await c.answered(question, listening=False)
+    assert not booked(d["start"])
+    # Early again, but this time she has only one short thing to say.
+    await _hears(c, 0.6)
+    await c.say("yes")
+    await until("booked", lambda: booked(d["start"]))
+    assert len(clinic.ai.requests) == used, "the wording never comes from the model"
+
+
+async def test_yes_in_two_parts_does_not_cut_off_the_confirmation(clinic: Clinic) -> None:
+    d = details()
+    clinic.think(lambda m: uses(("prepare_booking", d)))
+    c = await clinic.call()
+    await c.say(DETAILS)
+    await c.answered("Is that right")
+    c.slow = True
+    await c.say("Yes.")
+    await c.hear("StartOfTurn", "That")
+    await c.hear("EndOfTurn", "That is right.")
+    await _hears(c, 0.3)
+    await c.hear("StartOfTurn", "Yes")
+    await c.hear("EndOfTurn", "Yes.")
+    await asyncio.sleep(0.05)
+    assert booked(d["start"])
+    assert re.search("^You're booked with .* anything else", c.last), c.last
+    await c.say("wait what time was that")
+    await until("silence", lambda: c.got("clear"))
+
+
+async def test_hearing_something_else_does_not_count_as_hearing_the_details(clinic: Clinic) -> None:
+    d = details()
 
     def brain(m: Messages) -> Says:
-        t = last_tool(m)
-        if t and "error" in t:
-            refusals.append(t["error"])
-            return uses(("prepare_booking", d))
-        return uses(("prepare_booking", d)) if "book" in last_user(m).lower() else uses(("confirm_change", {}))
+        said = last_user(m).lower()
+        if "parking" in said:
+            return Says("Parking is free.")
+        return uses(("prepare_booking", d)) if "book" in said else uses(("confirm_change", {}))
 
     clinic.think(brain)
     c = await clinic.call()
     c.slow = True
     await c.say(DETAILS)
-    await until("the read-back", lambda: c.state == "speaking" and c.got("audio_end", gen=c.gen))
-    await c.send(t="pos", gen=c.gen, ms=1200)
-    await asyncio.sleep(0.03)
+    await _hears(c, 0.1)
     c.slow = False
-    await c.say("yes yes")
-    await until("the refusal", lambda: refusals and c.state == "listening")
-    assert "did not hear it" in refusals[0]
+    await c.say("wait is there parking")
+    await c.answered("Parking is free")
+    await c.say("yes")
+    await c.answered(r"^That's .* Is that right")
     assert not booked(d["start"])
     await c.say("yes")
     await until("booked", lambda: booked(d["start"]))

@@ -42,8 +42,14 @@ class Pending:
 
     kind: Literal["booking", "reschedule", "cancel"]
     turn: int
-    # Turns true once the caller has listened to the summary being read back.
+    # Which visit this is about, for the read-back, and in a few words for asking again.
+    visit: str = ""
+    brief: str = ""
+    # Turns true once the caller has heard or read the summary, or at least the part about the visit.
     heard: bool = False
+    visit_heard: bool = False
+    # The caller agreed too early, so they are being asked once more, in fewer words.
+    again: bool = False
     appointment_id: int = 0
     start: str = ""
     doctor_id: int = 0
@@ -51,6 +57,12 @@ class Pending:
     phone: str = ""
     dob: str = ""
     reason: str = ""
+
+    def listened(self, words: str, share: float) -> None:
+        """How much of the summary reached the caller. People often say "yes" just before the end, which is fine.
+        Agreeing after a few words is not."""
+        self.visit_heard = self.visit_heard or self.visit in words
+        self.heard = self.heard or share >= (0.5 if self.again else 0.7)
 
 
 @dataclass
@@ -94,6 +106,8 @@ class CallState:
     # Everything the caller has said, one entry per turn.
     said: list[str] = field(default_factory=list)
     pending: Pending | None = None
+    # The times found by the latest search.
+    offered: list[booking.Slot] = field(default_factory=list)
     form: Form = field(default_factory=Form)
     asking: Asking | None = None
     # Details given so far for the identity check, and which caller turn the check began with.
@@ -219,7 +233,7 @@ READERS: dict[Detail, tuple[str, Callable[[str], str | None]]] = {
 def quick_answer(text: str, c: CallState, turn: int) -> tuple[str, dict[str, str]] | None:
     """Some answers are too simple to need the AI model: a name, a number, a date or "yes", right after being asked.
     Handling them here is faster and exact. Anything unclear returns None and goes to the model."""
-    if c.pending and c.pending.heard and c.pending.turn == turn - 1 and said_yes(text):
+    if c.pending and c.pending.turn == turn - 1 and said_yes(text):
         return "confirm_change", {}
     # With a change still waiting for a yes, the model should ask about it first.
     if not c.pending and is_goodbye(text):
@@ -274,6 +288,7 @@ def check_availability(a: CheckAvailability, c: CallState) -> ToolResult:
     if not slots:
         note = "Nothing free in the next 60 days. Offer the waiting list or another doctor."
         return ToolResult({"free": [], "note": note})
+    c.offered = slots
     by_doctor: dict[str, list[str]] = {}
     for s in slots:
         by_doctor.setdefault(s.doctor, []).append(s.start)
@@ -303,10 +318,14 @@ class PrepareBooking(BaseModel):
 )
 def prepare_booking(a: PrepareBooking, c: CallState) -> ToolResult:
     f = c.form
-    f.doctor_id = a.doctor_id or f.doctor_id
+    # Models sometimes pass on the time without the doctor. The time offered says whose it is.
+    offering = {s.doctor_id for s in c.offered if s.start == a.start}
+    f.doctor_id = a.doctor_id or (offering.pop() if len(offering) == 1 else f.doctor_id)
     f.start = a.start or f.start
-    if not f.doctor_id or not f.start:
+    if not f.start:
         raise BookingError("Call check_availability and let the caller choose a time first.")
+    if not f.doctor_id:
+        raise BookingError("Call this again with the doctor_id as well as the start.")
     booking.hold(c.id, f.doctor_id, f.start)
 
     # Models sometimes fill in a missing detail with an invented one. Keep only what the caller said.
@@ -329,13 +348,15 @@ def prepare_booking(a: PrepareBooking, c: CallState) -> ToolResult:
         f.asked = ask
         c.asking = Asking("prepare_booking", ask, c.turn)
         return ToolResult({"held": True, "still_missing": missing}, say=QUESTIONS[ask][again])
+    doctor, when = booking.get_doctor(f.doctor_id)["name"], say_when(f.start)
     c.pending = Pending(
-        "booking", c.turn, doctor_id=f.doctor_id, start=f.start, name=f.name, phone=f.phone, dob=f.dob, reason=f.reason
-    )
+        "booking", c.turn, doctor_id=f.doctor_id, start=f.start, name=f.name, phone=f.phone, dob=f.dob, reason=f.reason,
+        visit=f"So that is {f.name}, with {doctor}, {when}.",
+        brief=f"That's {when} with {doctor}, phone {say_phone(f.phone)}. Is that right?",
+    )  # fmt: skip
     return ToolResult(
         {"ready": True, "next": NEXT},
-        say=f"So that is {f.name}, with {booking.get_doctor(f.doctor_id)['name']}, {say_when(f.start)}. "
-        f"Phone {say_phone(f.phone)}, born {say_birth_date(f.dob)}. Is that right?",
+        say=f"{c.pending.visit} Phone {say_phone(f.phone)}, born {say_birth_date(f.dob)}. Is that right?",
     )
 
 
@@ -416,7 +437,10 @@ class PrepareReschedule(BaseModel):
 def prepare_reschedule(a: PrepareReschedule, c: CallState) -> ToolResult:
     old = _own_appointment(c, a.appointment_ref)
     booking.hold(c.id, old["doctor_id"], a.new_start, old["id"])
-    c.pending = Pending("reschedule", c.turn, appointment_id=old["id"], start=a.new_start)
+    c.pending = Pending(
+        "reschedule", c.turn, appointment_id=old["id"], start=a.new_start,
+        brief=f"That's moving to {say_when(a.new_start)}. Is that right?",
+    )  # fmt: skip
     return ToolResult(
         {"ready": True, "next": NEXT},
         say=f"I'll move {old['patient']}'s visit with {old['doctor']} from {say_when(old['start'])}, "
@@ -431,7 +455,10 @@ class PrepareCancel(BaseModel):
 @tool("Get a cancellation ready for the caller to confirm. Does not cancel.")
 def prepare_cancel(a: PrepareCancel, c: CallState) -> ToolResult:
     old = _own_appointment(c, a.appointment_ref)
-    c.pending = Pending("cancel", c.turn, appointment_id=old["id"])
+    c.pending = Pending(
+        "cancel", c.turn, appointment_id=old["id"],
+        brief=f"That's cancelling {say_when(old['start'])}. Is that right?",
+    )  # fmt: skip
     return ToolResult(
         {"ready": True, "next": NEXT},
         say=f"I'll cancel {old['patient']}'s visit with {old['doctor']}, {say_when(old['start'])}. Is that right?",
@@ -452,12 +479,14 @@ def confirm_change(a: NoArguments, c: CallState) -> ToolResult:
     # The model can't skip the read-back: the caller must have spoken since the summary was prepared.
     if p.turn >= c.turn:
         raise BookingError("The caller has not answered yet. Read the summary and ask first.")
-    if not p.heard:
-        raise BookingError(
-            "The caller spoke over the summary and did not hear it. Read it again, shorter, and ask if it is right."
-        )
     if REFUSED.match(c.last_caller_text) and not AGREED.search(c.last_caller_text):
         raise BookingError("The caller did not agree. Ask what to change.")
+    if not p.heard:
+        # They agreed over the summary. Ask once more, only about what they missed, and in fixed words: a model asks
+        # differently each time, and may say it is booked when it is not.
+        p.turn, p.again = c.turn, True
+        missed = f"And the phone is {say_phone(p.phone)}, born {say_birth_date(p.dob)}. Is that right?"
+        return ToolResult({"done": False, "next": NEXT}, say=missed if p.phone and p.visit_heard else p.brief)
     if p.kind == "booking":
         return _confirm_booking(p, c)
     if p.kind == "reschedule":
@@ -561,7 +590,10 @@ class TransferToStaff(BaseModel):
 @tool("Connect the caller to a person at the clinic.")
 def transfer_to_staff(a: TransferToStaff, c: CallState) -> ToolResult:
     if not c.staff_online():
-        offer = "Nobody is available. Say so and offer to take a message with name and number."
+        offer = (
+            "Nobody is available. If the caller asked for a person, say so and offer to take a message with name and "
+            "number. If they did not, don't mention it: carry on with what they wanted, such as prepare_booking."
+        )
         return ToolResult({"connected": False, "next": offer})
     c.actions.append(f"Asked for a person: {a.reason}")
     return ToolResult(

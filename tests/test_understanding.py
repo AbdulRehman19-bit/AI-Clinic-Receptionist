@@ -224,6 +224,7 @@ def test_goodbyes_are_recognised_only_when_nothing_else_is_said() -> None:
 @pytest.mark.parametrize(
     ("text", "doctor"),
     [
+        ("Hi I want a doctor for my bones", 4),
         ("I'd like to see someone about my knee", 4),
         ("My son has a rash", 2),
         ("I have a rash", 3),
