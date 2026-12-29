@@ -95,6 +95,8 @@ class Config:
     max_call_minutes: float = field(default_factory=lambda: float(env("MAX_CALL_MINUTES", "10")))
     silence_ms: int = field(default_factory=lambda: int(env("SILENCE_MS", "12000")))
     ring_ms: int = field(default_factory=lambda: int(env("RING_MS", "30000")))
+    # Keep the greeting and a few other fixed sentences as sound files in the data folder.
+    save_voice: bool = field(default_factory=lambda: env("SAVE_VOICE", "true") == "true")
     # Prints what the AI and the caller did, with times.
     timing: bool = field(default_factory=lambda: bool(env("TIMING")))
 

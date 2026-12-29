@@ -22,6 +22,7 @@ from .booking import BookingError, run_schedule
 from .channel import BrowserSocket, secure
 from .config import ROOT, config
 from .db import open_database, run
+from .saved_voice import keep_sentences_saved
 from .seed import seed
 from .session import CallSession, finish_all_records
 
@@ -127,6 +128,8 @@ async def _running(_: FastAPI) -> AsyncIterator[None]:
         asyncio.create_task(_repeat(60, run_schedule)),
         asyncio.create_task(_repeat(6 * 3600, delete_old_calls)),
     ]
+    if config.save_voice and config.deepgram.key:
+        jobs.append(asyncio.create_task(keep_sentences_saved()))
     yield
     for job in jobs:
         job.cancel()

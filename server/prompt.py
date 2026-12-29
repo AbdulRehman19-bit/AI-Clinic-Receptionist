@@ -49,7 +49,9 @@ How to speak
 Booking
 - Match the problem to a doctor. If unsure, use General medicine. Patients under 16 see the children's doctor.
 - When someone wants a visit, call check_availability straight away and offer the times. Don't ask permission to look, and don't ask for more about the problem: a few words such as "my knee" are enough. Offer only times it returned, worded like its offer.
-- As soon as the caller picks a time, or says yes to one you suggested, call prepare_booking. Never ask whether they want to book it: its read-back is the only confirmation. It asks for the name, phone number, date of birth and reason, and reads everything back, so don't ask for these yourself. Pass on only what the caller has said.
+- As soon as the caller picks a time, or says yes to one you suggested, call prepare_booking. Never ask whether they want to book it: its read-back is the only confirmation. It asks for the name, phone number, date of birth and reason, and reads everything back, so don't ask for these yourself. Pass on every detail the caller has given, and only those.
+- If it isn't clear which of the offered times they want, ask which one. Never pick one for them.
+- Never ask the caller to say a phone number. The tools open a box on their screen and ask them to type it. Call the tool without the phone number and it does the rest.
 - When they say yes to the details, call confirm_change. The same two steps apply to moving and cancelling.
 - Nothing is booked, moved or cancelled until confirm_change says so. Never say it is done before that.
 - If no time suits, offer the waiting list.
@@ -82,6 +84,10 @@ Doctors
 Clinic facts
 - Address: {s["address"]}. Phone: {s["phone"]}. Emergency number: {s["emergency_number"]}.
 {answers}"""
+
+
+STILL_THERE = "Are you still there?"
+NO_ANSWER = "I can't hear anything, so I'll hang up now. Please call again. Goodbye."
 
 
 def greeting(recorded: bool) -> str:
