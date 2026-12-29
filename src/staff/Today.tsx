@@ -3,6 +3,7 @@ import { api } from '../api.ts'
 import { addDays, birthDate, clockTime, longDate, mins, phoneNumber, when } from '../dates.ts'
 import { useData } from './useData.ts'
 import { Dialog } from './Dialog.tsx'
+import { toast } from './Toast.tsx'
 
 export interface Doctor {
   id: number; name: string; specialty: string; sees: string; fee: number; follow_up_fee: number | null; about: string; slot_minutes: number; active: boolean
@@ -17,7 +18,10 @@ const STATUS = { booked: 'Booked', completed: 'Seen', no_show: 'Did not come', c
 const localToday = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` }
 
 export function Today({ version }: { version: number }) {
-  const [date, setDate] = useState(localToday)
+  const [{ date, way }, setDay] = useState(() => ({ date: localToday(), way: '' }))
+  const setDate = (d: string) => setDay(old => ({ date: d, way: d === old.date ? old.way : d > old.date ? 'later' : 'earlier' }))
+  const [clock, setClock] = useState(() => new Date())
+  useEffect(() => { const t = setInterval(() => setClock(new Date()), 30_000); return () => clearInterval(t) }, [])
   const { data: visits, error, reload } = useData<Visit[]>(`appointments?from=${date}&to=${date}`, version)
   const { data: doctors } = useData<Doctor[]>('doctors')
   const [open, setOpen] = useState<Visit | null>(null)
@@ -28,12 +32,13 @@ export function Today({ version }: { version: number }) {
   const edges = [...working.flatMap(d => d.hours.filter(h => h.weekday === weekday).flatMap(h => [mins(h.start), mins(h.end)])), ...active.flatMap(v => [mins(v.start.slice(11)), mins(v.end.slice(11))])]
   const from = Math.floor(Math.min(...edges, 540) / 60) * 60
   const to = Math.ceil(Math.max(...edges, 1020) / 60) * 60
+  const nowAt = date === localToday() ? clock.getHours() * 60 + clock.getMinutes() : -1
   const hours = Array.from({ length: (to - from) / 60 + 1 }, (_, i) => from + i * 60)
 
   return (
     <>
       <div className="page-head">
-        <h1>{longDate(date)}</h1>
+        <h1 key={date} className={`day-title ${way}`}>{longDate(date)}</h1>
         <div className="row">
           <button className="quiet" onClick={() => setDate(addDays(date, -1))} aria-label="Previous day">Back</button>
           <button className="quiet" onClick={() => setDate(localToday())} disabled={date === localToday()}>Today</button>
@@ -43,21 +48,22 @@ export function Today({ version }: { version: number }) {
         </div>
       </div>
       {error && <p className="error" role="alert">{error}</p>}
-      {visits && doctors && (working.length === 0 ? <p className="empty">No doctors work on this day.</p> : (
+      {doctors && (visits || working.length > 0) && (working.length === 0 ? <p className="empty">No doctors work on this day.</p> : (
         <div className="day-scroll">
-          <div className="day" style={{ gridTemplateColumns: `4.5rem repeat(${working.length}, minmax(11rem, 1fr))` }}>
+          <div key={date} className={`day ${way}`} style={{ gridTemplateColumns: `4.5rem repeat(${working.length}, minmax(11rem, 1fr))` }}>
             <div />
-            {working.map(d => <div key={d.id} className="day-doctor"><strong>{d.name}</strong><span>{d.specialty}, {active.filter(v => v.doctor_id === d.id).length} visits</span></div>)}
-            <div className="day-hours" style={{ height: (to - from) * PX }}>{hours.map(h => <span key={h} style={{ top: (h - from) * PX }}>{clockTime(`${String(h / 60).padStart(2, '0')}:00`).replace(':00', '')}</span>)}</div>
+            {working.map(d => <div key={d.id} className="day-doctor"><strong>{d.name}</strong><span>{d.specialty}, {visits ? `${active.filter(v => v.doctor_id === d.id).length} visits` : 'loading'}</span></div>)}
+            <div className="day-hours" style={{ height: (to - from) * PX }}>{hours.filter(h => nowAt < 0 || Math.abs(h - nowAt) > 14).map(h => <span key={h} style={{ top: (h - from) * PX }}>{clockTime(`${String(h / 60).padStart(2, '0')}:00`).replace(':00', '')}</span>)}{nowAt >= from && nowAt <= to && <span className="now-time" style={{ top: (nowAt - from) * PX }}>{clockTime(`${String(clock.getHours()).padStart(2, '0')}:${String(clock.getMinutes()).padStart(2, '0')}`).replace(/ [AP]M/, '')}</span>}</div>
             {working.map(d => (
               <div key={d.id} className="day-column" style={{ height: (to - from) * PX, backgroundSize: `100% ${60 * PX}px` }}>
                 {d.hours.filter(h => h.weekday === weekday).map(h => <div key={h.start} className="open-hours" style={{ top: (mins(h.start) - from) * PX, height: (mins(h.end) - mins(h.start)) * PX }} />)}
-                {active.filter(v => v.doctor_id === d.id).map(v => (
-                  <button key={v.id} className={`visit ${v.status}`} style={{ top: (mins(v.start.slice(11)) - from) * PX, height: (mins(v.end.slice(11)) - mins(v.start.slice(11))) * PX - 2 }} onClick={() => setOpen(v)}
+                {active.filter(v => v.doctor_id === d.id).map((v, i) => (
+                  <button key={v.id} className={`visit ${v.status}`} style={{ animationDelay: `${Math.min(i, 8) * 35}ms`, top: (mins(v.start.slice(11)) - from) * PX, height: (mins(v.end.slice(11)) - mins(v.start.slice(11))) * PX - 2 }} onClick={() => setOpen(v)}
                     aria-label={`${clockTime(v.start.slice(11))}, ${v.patient}, ${v.reason}, ${STATUS[v.status]}`}>
                     <strong>{clockTime(v.start.slice(11)).replace(/ [AP]M/, '')} {v.patient}</strong><span>{v.status === 'no_show' ? 'Did not come' : v.reason}</span>
                   </button>
                 ))}
+                {nowAt >= from && nowAt <= to && <div className="now-line" style={{ top: (nowAt - from) * PX }} aria-hidden="true" />}
               </div>
             ))}
           </div>
@@ -74,7 +80,7 @@ function VisitDialog({ visit: v, close, done }: { visit: Visit; close: () => voi
   const [mode, setMode] = useState<'' | 'move' | 'cancel'>('')
   const [date, setDate] = useState(v.start.slice(0, 10))
   const [start, setStart] = useState('')
-  const change = (body: object) => api(`appointments/${v.id}`, 'PATCH', body).then(done, e => setError(e.message))
+  const change = (body: object, said: string) => api(`appointments/${v.id}`, 'PATCH', body).then(() => { toast(said); done() }, e => setError(e.message))
   const started = v.start <= `${localToday()}T${new Date().toTimeString().slice(0, 5)}`
   return (
     <Dialog title={v.patient} close={close}>
@@ -91,14 +97,14 @@ function VisitDialog({ visit: v, close, done }: { visit: Visit; close: () => voi
       {mode === 'move' ? (
         <>
           <TimePicker doctor={v.doctor_id} date={date} setDate={setDate} start={start} setStart={setStart} />
-          <div className="row"><button className="main" disabled={!start} onClick={() => change({ start: `${date}T${start}` })}>Move visit</button><button className="quiet" onClick={() => setMode('')}>Keep as it is</button></div>
+          <div className="row"><button className="main" disabled={!start} onClick={() => change({ start: `${date}T${start}` }, 'Visit moved')}>Move visit</button><button className="quiet" onClick={() => setMode('')}>Keep as it is</button></div>
         </>
       ) : mode === 'cancel' ? (
-        <div className="row"><button className="danger" onClick={() => change({ status: 'cancelled' })}>Yes, cancel this visit</button><button className="quiet" onClick={() => setMode('')}>Keep it</button></div>
+        <div className="row"><button className="danger" onClick={() => change({ status: 'cancelled' }, 'Visit cancelled')}>Yes, cancel this visit</button><button className="quiet" onClick={() => setMode('')}>Keep it</button></div>
       ) : (
         <div className="row">
-          {started && v.status !== 'completed' && <button className="main" onClick={() => change({ status: 'completed' })}>Mark as seen</button>}
-          {started && v.status !== 'no_show' && <button className="quiet" onClick={() => change({ status: 'no_show' })}>Did not come</button>}
+          {started && v.status !== 'completed' && <button className="main" onClick={() => change({ status: 'completed' }, 'Marked as seen')}>Mark as seen</button>}
+          {started && v.status !== 'no_show' && <button className="quiet" onClick={() => change({ status: 'no_show' }, 'Marked as did not come')}>Did not come</button>}
           {v.status === 'booked' && <><button className="quiet" onClick={() => setMode('move')}>Move</button><button className="quiet" onClick={() => setMode('cancel')}>Cancel visit</button></>}
         </div>
       )}
@@ -131,7 +137,7 @@ function NewVisit({ doctors, date: first, close, done }: { doctors: Doctor[]; da
       <form className="form" onSubmit={e => {
         e.preventDefault()
         const f = new FormData(e.currentTarget)
-        api('appointments', 'POST', { doctor_id: doctor, start: `${date}T${start}`, name: f.get('name'), phone: f.get('phone'), dob: f.get('dob'), reason: f.get('reason') }).then(done, x => setError(x.message))
+        api('appointments', 'POST', { doctor_id: doctor, start: `${date}T${start}`, name: f.get('name'), phone: f.get('phone'), dob: f.get('dob'), reason: f.get('reason') }).then(() => { toast('Visit booked'); done() }, x => setError(x.message))
       }}>
         <label>Doctor<select value={doctor} onChange={e => setDoctor(Number(e.target.value))}>{doctors.map(d => <option key={d.id} value={d.id}>{d.name}, {d.specialty}</option>)}</select></label>
         <TimePicker doctor={doctor} date={date} setDate={setDate} start={start} setStart={setStart} />

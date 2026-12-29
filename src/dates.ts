@@ -10,6 +10,6 @@ export function clockTime(t: string) {
   return `${Math.floor(m / 60) % 12 || 12}:${String(m % 60).padStart(2, '0')} ${m < 720 ? 'AM' : 'PM'}`
 }
 export const when = (l: string) => `${shortDate(l)}, ${clockTime(l.slice(11))}`
-export const length = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`
+export const length = (sec: number) => { const s = Math.max(0, sec); return `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}` }
 export const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`
 export const phoneNumber = (p: string) => p.length === 7 ? `${p.slice(0, 3)} ${p.slice(3)}` : p.length === 10 ? `${p.slice(0, 3)} ${p.slice(3, 6)} ${p.slice(6)}` : p

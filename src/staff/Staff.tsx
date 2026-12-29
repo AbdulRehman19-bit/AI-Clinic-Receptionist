@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { api } from '../api.ts'
 import { Phone } from '../audio.ts'
 import { length } from '../dates.ts'
@@ -7,6 +7,7 @@ import { Calls } from './Calls.tsx'
 import { Todo } from './Todo.tsx'
 import { Messages, Reports } from './Records.tsx'
 import { Doctors, Settings } from './Setup.tsx'
+import { Toast } from './Toast.tsx'
 
 export interface Me { name: string; role: 'manager' | 'staff' }
 export interface LiveCall { id: string; state: string; caller: string; startedAt: number; mic: boolean }
@@ -140,9 +141,7 @@ function Desk({ me, signOut }: { me: Me; signOut: () => void }) {
     <div className="desk">
       <header className="desk-top">
         <strong className="brand">Front desk</strong>
-        <nav aria-label="Sections">
-          {TABS.map(t => <button key={t} aria-current={tab === t ? 'page' : undefined} onClick={() => go(t)}>{t}{t === 'To do' && openTasks > 0 && <span className="count">{openTasks}</span>}</button>)}
-        </nav>
+        <Tabs tab={tab} go={go} openTasks={openTasks} />
         <div className="desk-me">
           <label className="switch"><input type="checkbox" role="switch" checked={available} onChange={e => { wantAvailable.current = e.target.checked; setAvailable(e.target.checked); send({ t: 'available', on: e.target.checked }) }} /><span>Take calls</span></label>
           <button className="quiet" onClick={signOut}>Sign out</button>
@@ -163,7 +162,7 @@ function Desk({ me, signOut }: { me: Me; signOut: () => void }) {
         return (
         <section key={c.id} className={`live ${urgent ? 'emergency' : c.state === 'ringing' ? 'waiting' : ''}`} role={urgent || c.state === 'ringing' ? 'alert' : undefined} aria-label={`Live call, ${c.caller}`}>
           <div>
-            <strong>{c.caller}</strong>
+            <strong className="live-name">{c.caller}</strong>
             <span>{c.state === 'staff' ? (mine === c.id ? 'You are on this call' : 'Talking to staff') : c.state === 'ringing' ? 'Waiting for a person' : 'Talking to the assistant'}, {length((now - c.startedAt) / 1000)}</span>
           </div>
           <p>{urgent ? <><strong>Possible emergency.</strong> "{urgent.text}"</> : liveLines[c.id]?.at(-1)?.text ?? ''}</p>
@@ -176,7 +175,7 @@ function Desk({ me, signOut }: { me: Me; signOut: () => void }) {
         )
       })}
 
-      <main className="desk-main">
+      <main className="desk-main" key={tab}>
         {tab === 'Today' && <Today version={version} />}
         {tab === 'Calls' && <Calls version={version} />}
         {tab === 'To do' && <Todo version={version} />}
@@ -185,7 +184,34 @@ function Desk({ me, signOut }: { me: Me; signOut: () => void }) {
         {tab === 'Doctors' && <Doctors />}
         {tab === 'Settings' && <Settings me={me} />}
       </main>
+      <Toast />
     </div>
+  )
+}
+
+/** The marker slides to the open section. */
+function Tabs({ tab, go, openTasks }: { tab: Tab; go: (t: Tab) => void; openTasks: number }) {
+  const nav = useRef<HTMLElement>(null)
+  const [mark, setMark] = useState<{ x: number; w: number } | null>(null)
+  useLayoutEffect(() => {
+    const place = () => {
+      const b = nav.current?.querySelector<HTMLElement>('[aria-current]')
+      if (b) setMark({ x: b.offsetLeft, w: b.offsetWidth })
+    }
+    place()
+    const watch = new ResizeObserver(place)
+    nav.current?.querySelectorAll('button').forEach(b => watch.observe(b))
+    return () => watch.disconnect()
+  }, [tab, openTasks])
+  useEffect(() => {
+    const n = nav.current, b = n?.querySelector<HTMLElement>('[aria-current]')
+    if (n && b) n.scrollTo({ left: b.offsetLeft - (n.clientWidth - b.offsetWidth) / 2 })
+  }, [tab])
+  return (
+    <nav aria-label="Sections" ref={nav}>
+      {mark && <i className="tab-mark" aria-hidden="true" style={{ transform: `translateX(${mark.x}px)`, width: mark.w }} />}
+      {TABS.map(t => <button key={t} aria-current={tab === t ? 'page' : undefined} onClick={() => go(t)}>{t}{t === 'To do' && openTasks > 0 && <span key={openTasks} className="count" aria-label={`, ${openTasks} open`}>{openTasks}</span>}</button>)}
+    </nav>
   )
 }
 

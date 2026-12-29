@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { api } from '../api.ts'
 import { useData } from './useData.ts'
 import { Dialog } from './Dialog.tsx'
+import { toast } from './Toast.tsx'
 import type { Doctor } from './Today.tsx'
 import type { Me } from './Staff.tsx'
 import { clockTime, shortDate, when } from '../dates.ts'
@@ -9,6 +10,22 @@ import { clockTime, shortDate, when } from '../dates.ts'
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
 const ORDER = [1, 2, 3, 4, 5, 6, 0]
 const NEW: Omit<Doctor, 'id'> = { name: '', specialty: '', sees: '', fee: 0, follow_up_fee: null, about: '', slot_minutes: 20, active: true, hours: ORDER.slice(0, 5).map(weekday => ({ weekday, start: '09:00', end: '17:00' })), leave: [] }
+
+/** Days with the same hours are grouped: "Mon to Fri 10 AM to 1 PM, 2 PM to 6 PM". */
+function weekOf(hours: Doctor['hours']): string {
+  const groups: { days: number[]; text: string }[] = []
+  ORDER.forEach((w, i) => {
+    const text = hours.filter(h => h.weekday === w).map(h => `${clockTime(h.start)} to ${clockTime(h.end)}`.replace(/:00/g, '')).join(', ')
+    if (!text) return
+    const same = groups.find(g => g.text === text)
+    if (same) same.days.push(i); else groups.push({ days: [i], text })
+  })
+  const name = (i: number) => DAYS[ORDER[i]].slice(0, 3)
+  return groups.map(({ days, text }) => {
+    const run = days.length > 2 && days.at(-1)! - days[0] === days.length - 1
+    return `${run ? `${name(days[0])} to ${name(days.at(-1)!)}` : days.map(name).join(', ')}: ${text}`
+  }).join('; ') || 'No working hours'
+}
 
 export function Doctors() {
   const { data, error, reload } = useData<Doctor[]>('doctors')
@@ -23,7 +40,7 @@ export function Doctors() {
           <li key={d.id}>
             <div><strong>{d.name}{!d.active && ' (not taking visits)'}</strong><span>{d.specialty}, {d.slot_minutes} minutes, fee {d.fee}{d.follow_up_fee !== null && `, follow-up ${d.follow_up_fee}`}</span>
               {d.about && <p>{d.about}</p>}
-              <p>{ORDER.filter(w => d.hours.some(h => h.weekday === w)).map(w => `${DAYS[w].slice(0, 3)} ${d.hours.filter(h => h.weekday === w).map(h => `${clockTime(h.start)} to ${clockTime(h.end)}`.replace(/:00/g, '')).join(', ')}`).join('; ') || 'No working hours'}</p>
+              <p>{weekOf(d.hours)}</p>
               {d.leave.length > 0 && <p>Away {d.leave.map(l => `${shortDate(l.from_date)} to ${shortDate(l.to_date)}`).join('; ')}</p>}</div>
             <button className="quiet" onClick={() => setEdit(d)}>Edit</button>
           </li>
@@ -41,7 +58,7 @@ function DoctorDialog({ start, close, done }: { start: Doctor | Omit<Doctor, 'id
   const save = () => {
     const { name, specialty, sees, fee, follow_up_fee, about, slot_minutes, active, hours, leave } = d
     const body = { name, specialty, sees, fee, follow_up_fee, about, slot_minutes, active, hours, leave }
-    api('id' in start ? `doctors/${start.id}` : 'doctors', 'id' in start ? 'PUT' : 'POST', body).then(done, e => setError(e.message))
+    api('id' in start ? `doctors/${start.id}` : 'doctors', 'id' in start ? 'PUT' : 'POST', body).then(() => { toast('Saved. Used from the next call.'); done() }, e => setError(e.message))
   }
   return (
     <Dialog title={'id' in start ? start.name : 'Add doctor'} close={close}>
@@ -98,13 +115,13 @@ export function Settings({ me }: { me: Me }) {
   const { data } = useData<{ settings: Record<string, string>; answers: { topic: string; answer: string }[] }>('settings')
   const [s, setS] = useState<Record<string, string> | null>(null)
   const [answers, setAnswers] = useState<{ topic: string; answer: string }[]>([])
-  const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null)
+  const [note, setNote] = useState<{ text: string } | null>(null)
   useEffect(() => { if (data) { setS(data.settings); setAnswers(data.answers.map(({ topic, answer }) => ({ topic, answer }))) } }, [data])
   if (!s) return null
   return (
     <>
       <div className="page-head"><h1>Settings</h1></div>
-      <form className="form settings" onSubmit={e => { e.preventDefault(); api('settings', 'PUT', { settings: s, answers }).then(() => setNote({ ok: true, text: 'Saved. The next call uses these settings.' }), x => setNote({ ok: false, text: x.message })) }}>
+      <form className="form settings" onSubmit={e => { e.preventDefault(); api('settings', 'PUT', { settings: s, answers }).then(() => { setNote(null); toast('Saved. Used from the next call.') }, x => setNote({ text: x.message })) }}>
         <h2>Clinic</h2>
         <div className="two">{FIELDS.map(([k, label]) => <label key={k}>{label}<input value={s[k] ?? ''} onChange={e => { setNote(null); setS({ ...s, [k]: e.target.value }) }} /></label>)}</div>
         <label className="check"><input type="checkbox" checked={s.record_calls === 'yes'} onChange={e => setS({ ...s, record_calls: e.target.checked ? 'yes' : 'no' })} />Record calls and tell callers so</label>
@@ -118,7 +135,7 @@ export function Settings({ me }: { me: Me }) {
           </div>
         ))}
         <button type="button" className="quiet" onClick={() => setAnswers([...answers, { topic: '', answer: '' }])}>Add an answer</button>
-        {note && <p className={note.ok ? 'ok' : 'error'} role="status">{note.text}</p>}
+        {note && <p className="error" role="alert">{note.text}</p>}
         <button className="main">Save settings</button>
       </form>
       {me.role === 'manager' && <Manager />}
@@ -138,7 +155,7 @@ function Manager() {
         e.preventDefault()
         const form = e.currentTarget
         const f = new FormData(form)
-        api('staff', 'POST', { name: f.get('name'), username: f.get('username'), password: f.get('password') }).then(() => { form.reset(); setError(''); void reload() }, x => setError(x.message))
+        api('staff', 'POST', { name: f.get('name'), username: f.get('username'), password: f.get('password') }).then(() => { form.reset(); setError(''); toast('Person added'); void reload() }, x => setError(x.message))
       }}>
         <label>Name<input name="name" required /></label><label>Username<input name="username" required autoComplete="off" /></label>
         <label>Password<input name="password" type="password" required minLength={10} autoComplete="new-password" /></label>
