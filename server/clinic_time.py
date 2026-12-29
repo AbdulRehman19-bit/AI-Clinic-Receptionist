@@ -105,8 +105,10 @@ def say_phone(digits: str) -> str:
     if len(digits) <= 7:
         groups = [digits[:3], digits[3:]]
     else:
+        # Threes from the right, so a leftover digit joins the first group: 0336, 676, 6760.
         start = digits[:-4]
-        groups = [start[i : i + 3] for i in range(0, len(start), 3)] + [digits[-4:]]
+        first = len(start) % 3 + 3 if len(start) % 3 == 1 else len(start) % 3 or 3
+        groups = [start[:first], *(start[i : i + 3] for i in range(first, len(start), 3)), digits[-4:]]
     return ", ".join(" ".join(g) for g in groups)
 
 

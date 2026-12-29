@@ -76,6 +76,8 @@ def test_dates_are_spoken_naturally() -> None:
     assert say_when("2027-01-11T14:30") == "today, Monday, January 11 at 2:30 PM"
     assert say_phone("5550142") == "5 5 5, 0 1 4 2"
     assert say_phone("2125550142") == "2 1 2, 5 5 5, 0 1 4 2"
+    assert say_phone("03360001234") == "0 3 3 6, 0 0 0, 1 2 3 4"
+    assert say_phone("923360001234") == "9 2, 3 3 6, 0 0 0, 1 2 3 4"
     assert say_birth_date("1988-03-14") == "March 14, 1988"
     assert say_time("12:00") == "12 PM"
     assert say_time("00:05") == "12:05 AM"
