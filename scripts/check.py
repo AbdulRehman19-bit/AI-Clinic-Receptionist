@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 import numpy as np
 
+from server.channel import secure
 from server.config import Service, config, safe_console
 from server.speech import Stt, Tts
 
@@ -49,7 +50,9 @@ async def try_model(name: str, service: Service, model: str, effort: str) -> flo
         "tools": [TOOL],
     }
     times = []
-    async with httpx.AsyncClient(timeout=15, headers={"Authorization": f"Bearer {service.key}"}) as web:
+    async with httpx.AsyncClient(
+        timeout=15, verify=secure(), headers={"Authorization": f"Bearer {service.key}"}
+    ) as web:
         for _ in range(3):
             start = time.perf_counter()
             first = 0.0

@@ -16,6 +16,7 @@ import numpy as np
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
 
+from server.channel import secure
 from server.config import config, safe_console
 
 safe_console()
@@ -41,7 +42,7 @@ async def _make_clip(who: str, text: str) -> Sound:
     async with _one_at_a_time:
         await asyncio.sleep(0.12)  # Spread out, so the service does not refuse them.
     query = f"model=aura-2-{who}-en&encoding=linear16&sample_rate=16000&container=none"
-    async with httpx.AsyncClient(timeout=20) as web:
+    async with httpx.AsyncClient(timeout=20, verify=secure()) as web:
         r = await web.post(
             f"https://api.deepgram.com/v1/speak?{query}",
             headers={"Authorization": f"Token {config.deepgram.key}"},
