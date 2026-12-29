@@ -1,14 +1,16 @@
 import { Phone } from './audio.ts'
 
 export type CallState = 'idle' | 'connecting' | 'listening' | 'thinking' | 'speaking' | 'ringing' | 'staff' | 'ended'
-export interface Line { id: number; role: 'caller' | 'agent' | 'note'; text: string; replyMs?: number }
+export interface Line { id: number; role: 'caller' | 'agent' | 'note'; text: string; replyMs?: number; heard?: boolean }
 export interface Text { id: number; body: string; link: string | null; kind: string }
 export interface Latency { total: number; silence: number; thinking: number; voice: number }
 export interface Snapshot {
   state: CallState; mic: boolean; muted: boolean; lines: Line[]; partial: string; actions: { title: string; detail: string }[]; texts: Text[]
   latency: Latency | null; notice: string; startedAt: number; endedAt: number
+  /** Chosen before the call, said once the greeting is over. */
+  next: string
 }
-export const BLANK: Snapshot = { state: 'idle', mic: false, muted: false, lines: [], partial: '', actions: [], texts: [], latency: null, notice: '', startedAt: 0, endedAt: 0 }
+export const BLANK: Snapshot = { state: 'idle', mic: false, muted: false, lines: [], partial: '', actions: [], texts: [], latency: null, notice: '', startedAt: 0, endedAt: 0, next: '' }
 
 /** One call from the caller's side: the connection, the sound, and what the page shows. */
 export class Call {
@@ -21,6 +23,8 @@ export class Call {
   private localLeft = 0
   private localEnding = false
   private over = false
+  private greeted = false
+  private heardAt = 0
 
   constructor(show: (s: Snapshot) => void) { this.show = show }
 
@@ -29,8 +33,8 @@ export class Call {
     this.show(this.snap)
   }
 
-  async start(useMic: boolean) {
-    this.set({ ...BLANK, state: 'connecting' })
+  async start(useMic: boolean, next = '') {
+    this.set({ ...BLANK, state: 'connecting', next })
     this.phone = new Phone()
     try {
       await this.phone.start(e => {
@@ -64,11 +68,16 @@ export class Call {
     switch (m.t) {
       case 'ready': this.callId = m.callId; this.set({ state: 'listening', startedAt: Date.now() }); break
       case 'busy': this.fail('All lines are busy. Try again in a few minutes.'); break
-      case 'state': this.phone?.hold(m.state === 'ringing'); if (m.state !== 'ended') this.set({ state: m.state }); break
-      case 'partial': this.set({ partial: m.text }); break
+      case 'state': this.phone?.hold(m.state === 'ringing'); if (m.state !== 'ended') this.set({ state: m.state })
+        if (m.state === 'speaking') this.greeted = true
+        if (m.state === 'listening' && this.greeted && this.snap.next) this.say(this.snap.next)
+        break
+      case 'partial': if (m.text) this.heardAt = Date.now(); this.set({ partial: m.text }); break
       case 'line': {
         const old = this.snap.lines.findIndex(l => l.id === m.id)
-        const line = { id: m.id, role: m.role, text: m.text }
+        // Already on screen while it was being heard, so it should not arrive a second time.
+        const line = { id: m.id, role: m.role, text: m.text, ...(old < 0 && m.role === 'caller' && { heard: Date.now() - this.heardAt < 6000 }) }
+        if (m.role === 'caller') this.heardAt = 0
         this.set({ lines: old < 0 ? [...this.snap.lines, line] : this.snap.lines.map((l, i) => i === old ? { ...l, ...line } : l) })
         break
       }
@@ -121,7 +130,7 @@ export class Call {
   }
 
   private send(m: object) { if (this.ws?.readyState === 1) this.ws.send(JSON.stringify(m)) }
-  say(text: string) { this.send({ t: 'text', text }) }
+  say(text: string) { this.set({ next: '' }); this.send({ t: 'text', text }) }
   mute(on: boolean) { this.phone?.mute(on); this.set({ muted: on }) }
   levels() { return this.phone?.levels() ?? { mic: 0, voice: 0 } }
 
@@ -133,6 +142,6 @@ export class Call {
     this.stopLocal()
     this.phone?.close()
     this.ws?.close()
-    this.set({ state: 'ended', partial: '', endedAt: Date.now() })
+    this.set({ state: 'ended', partial: '', next: '', endedAt: Date.now() })
   }
 }
