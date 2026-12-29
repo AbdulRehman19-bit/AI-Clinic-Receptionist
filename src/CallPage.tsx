@@ -36,7 +36,7 @@ export function CallPage() {
     const t = setInterval(() => setNow(Date.now()), 500)
     return () => clearInterval(t)
   }, [live])
-  useEffect(() => { log.current?.scrollTo({ top: log.current.scrollHeight }) }, [snap.lines, snap.partial, snap.next, snap.state])
+  useEffect(() => { log.current?.scrollTo({ top: log.current.scrollHeight }) }, [snap.lines, snap.partial, snap.next, snap.state, snap.phoneBox])
 
   const start = (mic: boolean, next = '') => {
     call.current?.hangUp()
@@ -46,6 +46,13 @@ export function CallPage() {
   const levels = useCallback(() => call.current?.levels() ?? { mic: 0, voice: 0 }, [])
   // The button that was pressed is gone once the call begins, so move the keyboard somewhere useful.
   useEffect(() => { if (snap.startedAt) (snap.mic ? heading.current : input.current)?.focus({ preventScroll: true }) }, [snap.startedAt, snap.mic])
+
+  // The same goes for the phone number box once the number is sent.
+  const typingPhone = useRef(false)
+  useEffect(() => {
+    if (typingPhone.current && !snap.phoneBox && live && document.activeElement === document.body) (snap.mic ? heading.current : input.current)?.focus({ preventScroll: true })
+    typingPhone.current = snap.phoneBox !== null
+  }, [snap.phoneBox, snap.mic, live])
 
   const missing = status ? [!status.speech && 'DEEPGRAM_API_KEY', !status.ai && 'GROQ_API_KEY'].filter(Boolean) : []
   const talked = snap.startedAt ? Math.max(0, ((snap.endedAt || now) - snap.startedAt) / 1000) : 0
@@ -116,6 +123,7 @@ export function CallPage() {
               {snap.state === 'thinking' && <div className="turn agent typing" aria-hidden="true"><span className="who">{name}</span><p><i /><i /><i /></p></div>}
             </div>
           )}
+          {live && snap.phoneBox && <PhoneBox heard={snap.phoneBox.value} typing={() => call.current?.typing()} send={n => call.current?.sendPhone(n)} />}
           {live && (
             <form className="type" onSubmit={e => { e.preventDefault(); if (draft.trim()) { call.current?.say(draft); setDraft('') } }}>
               <input ref={input} aria-label={`Type to ${snap.state === 'staff' ? 'staff' : name}`} placeholder={snap.state === 'staff' ? 'Type to staff' : snap.mic ? 'Type here if you prefer' : `Type to ${name}`} value={draft} maxLength={500} onChange={e => setDraft(e.target.value)} />
@@ -142,6 +150,33 @@ export function CallPage() {
         </section>
       </main>
     </div>
+  )
+}
+
+/** Phone numbers are typed, because a single misheard digit makes them useless. */
+function PhoneBox({ heard, typing, send }: { heard: string; typing: () => void; send: (digits: string) => void }) {
+  const [value, setValue] = useState(phoneNumber(heard))
+  const [problem, setProblem] = useState('')
+  const box = useRef<HTMLInputElement>(null)
+  useEffect(() => { box.current?.focus({ preventScroll: true }) }, [])
+  // A number she hears later must not replace what is being typed.
+  useEffect(() => { if (heard) setValue(v => v.trim() ? v : phoneNumber(heard)) }, [heard])
+  const submit = () => {
+    const digits = value.replace(/[^0-9]/g, '')
+    if (digits.length >= 7 && digits.length <= 15) { setProblem(''); send(digits); return }
+    setProblem(digits.length < 7 ? 'That number is too short. Enter at least 7 digits.' : 'That number is too long. Enter at most 15 digits.')
+    box.current?.focus()
+  }
+  return (
+    <form className="phone-box" noValidate onSubmit={e => { e.preventDefault(); submit() }}>
+      <label htmlFor="phone-number">{heard ? 'Check your phone number' : 'Type your phone number'}</label>
+      <div>
+        <input ref={box} id="phone-number" type="tel" inputMode="tel" autoComplete="tel" maxLength={30} value={value} aria-invalid={!!problem} aria-describedby={problem ? 'phone-problem' : undefined}
+          onChange={e => { setValue(e.target.value); setProblem(''); typing() }} />
+        <button>Send</button>
+      </div>
+      {problem && <p id="phone-problem" className="error" role="alert">{problem}</p>}
+    </form>
   )
 }
 

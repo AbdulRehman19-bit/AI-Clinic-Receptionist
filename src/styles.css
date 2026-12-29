@@ -98,6 +98,13 @@ button.quiet.on-dark:hover:enabled { background: #1a4d41; }
 .turn.caller { align-self: flex-end; background: var(--wash); border-radius: 14px; padding: 0.7rem 1rem; }
 .turn.now p { color: var(--soft); }
 .log-note { font-size: 0.9375rem; color: var(--soft); text-align: center; }
+.phone-box { flex: none; display: grid; gap: 0.5rem; background: var(--deep); color: #fff; border-radius: 14px; padding: 1rem 1.1rem 1.1rem; animation: rise var(--slow) var(--spring); }
+.phone-box label { font-size: 1.125rem; }
+.phone-box div { display: flex; gap: 0.6rem; }
+.phone-box input { color: var(--ink); font-size: 1.25rem; font-variant-numeric: tabular-nums; letter-spacing: 0.02em; border-color: transparent; min-width: 0; }
+.phone-box button { background: #fff; color: var(--deep); }
+.phone-box button:hover:enabled { background: #dff3e8; }
+.phone-box .error { color: #ffd2cc; }
 .type { display: flex; gap: 0.6rem; }
 .type button { background: var(--green); color: #fff; }
 .type button:hover:enabled { background: var(--green-hover); }
