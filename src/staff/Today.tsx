@@ -5,7 +5,7 @@ import { useData } from './useData.ts'
 import { Dialog } from './Dialog.tsx'
 
 export interface Doctor {
-  id: number; name: string; specialty: string; sees: string; fee: number; slot_minutes: number; active: boolean
+  id: number; name: string; specialty: string; sees: string; fee: number; follow_up_fee: number | null; about: string; slot_minutes: number; active: boolean
   hours: { weekday: number; start: string; end: string }[]; leave: { from_date: string; to_date: string }[]
 }
 interface Visit {

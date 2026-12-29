@@ -7,7 +7,7 @@ import { birthDate, length, phoneNumber, seconds } from './dates.ts'
 
 interface Status {
   speech: boolean; ai: boolean; clinic: string; receptionist: string; emergency: string; recorded: boolean; keepDays: number
-  doctors: { name: string; specialty: string }[]; sample: { name: string; phone: string; dob: string } | null
+  currency: string; doctors: { name: string; specialty: string; fee: number; follow_up_fee: number | null }[]; sample: { name: string; phone: string; dob: string } | null
 }
 
 const STATE_TEXT: Record<Snapshot['state'], string> = {
@@ -150,6 +150,7 @@ function Ideas({ status }: { status: Status | null }) {
         <li>I'd like to see someone about my knee.</li>
         <li>My son needs a vaccination on Thursday afternoon.</li>
         <li>What do I need to do before a fasting blood test?</li>
+        <li>How much does Dr. Keller charge?</li>
         <li>Can I talk to a person?</li>
       </ul>
       {status.sample && (
@@ -164,7 +165,7 @@ function Ideas({ status }: { status: Status | null }) {
         </>
       )}
       <h2>Doctors</h2>
-      <ul className="doctors">{status.doctors.map(d => <li key={d.name}><strong>{d.name}</strong><span>{d.specialty}</span></li>)}</ul>
+      <ul className="doctors">{status.doctors.map(d => <li key={d.name}><strong>{d.name}</strong><span>{d.specialty}</span><span>{status.currency}{d.fee} a visit{d.follow_up_fee !== null && `, ${status.currency}${d.follow_up_fee} follow-up`}</span></li>)}</ul>
     </div>
   )
 }

@@ -8,7 +8,7 @@ import { clockTime, shortDate, when } from '../dates.ts'
 
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
 const ORDER = [1, 2, 3, 4, 5, 6, 0]
-const NEW: Omit<Doctor, 'id'> = { name: '', specialty: '', sees: '', fee: 0, slot_minutes: 20, active: true, hours: ORDER.slice(0, 5).map(weekday => ({ weekday, start: '09:00', end: '17:00' })), leave: [] }
+const NEW: Omit<Doctor, 'id'> = { name: '', specialty: '', sees: '', fee: 0, follow_up_fee: null, about: '', slot_minutes: 20, active: true, hours: ORDER.slice(0, 5).map(weekday => ({ weekday, start: '09:00', end: '17:00' })), leave: [] }
 
 export function Doctors() {
   const { data, error, reload } = useData<Doctor[]>('doctors')
@@ -21,7 +21,8 @@ export function Doctors() {
       <ul className="tasks">
         {data?.map(d => (
           <li key={d.id}>
-            <div><strong>{d.name}{!d.active && ' (not taking visits)'}</strong><span>{d.specialty}, {d.slot_minutes} minutes, fee {d.fee}</span>
+            <div><strong>{d.name}{!d.active && ' (not taking visits)'}</strong><span>{d.specialty}, {d.slot_minutes} minutes, fee {d.fee}{d.follow_up_fee !== null && `, follow-up ${d.follow_up_fee}`}</span>
+              {d.about && <p>{d.about}</p>}
               <p>{ORDER.filter(w => d.hours.some(h => h.weekday === w)).map(w => `${DAYS[w].slice(0, 3)} ${d.hours.filter(h => h.weekday === w).map(h => `${clockTime(h.start)} to ${clockTime(h.end)}`.replace(/:00/g, '')).join(', ')}`).join('; ') || 'No working hours'}</p>
               {d.leave.length > 0 && <p>Away {d.leave.map(l => `${shortDate(l.from_date)} to ${shortDate(l.to_date)}`).join('; ')}</p>}</div>
             <button className="quiet" onClick={() => setEdit(d)}>Edit</button>
@@ -38,8 +39,8 @@ function DoctorDialog({ start, close, done }: { start: Doctor | Omit<Doctor, 'id
   const [error, setError] = useState('')
   const set = (p: Partial<Doctor>) => setD(x => ({ ...x, ...p }))
   const save = () => {
-    const { name, specialty, sees, fee, slot_minutes, active, hours, leave } = d
-    const body = { name, specialty, sees, fee, slot_minutes, active, hours, leave }
+    const { name, specialty, sees, fee, follow_up_fee, about, slot_minutes, active, hours, leave } = d
+    const body = { name, specialty, sees, fee, follow_up_fee, about, slot_minutes, active, hours, leave }
     api('id' in start ? `doctors/${start.id}` : 'doctors', 'id' in start ? 'PUT' : 'POST', body).then(done, e => setError(e.message))
   }
   return (
@@ -48,8 +49,10 @@ function DoctorDialog({ start, close, done }: { start: Doctor | Omit<Doctor, 'id
         <label>Name<input value={d.name} required maxLength={100} placeholder="Dr. First Last" onChange={e => set({ name: e.target.value })} /></label>
         <label>Specialty<input value={d.specialty} required maxLength={100} onChange={e => set({ specialty: e.target.value })} /></label>
         <label>What they see<textarea rows={2} value={d.sees} maxLength={500} onChange={e => set({ sees: e.target.value })} /></label>
+        <label>About the doctor<textarea rows={2} value={d.about} maxLength={300} placeholder="Experience and languages" onChange={e => set({ about: e.target.value })} /></label>
         <div className="two">
           <label>Fee<input type="number" min={0} value={d.fee} onChange={e => set({ fee: e.target.valueAsNumber || 0 })} /></label>
+          <label>Follow-up fee (optional)<input type="number" min={0} value={d.follow_up_fee ?? ''} onChange={e => set({ follow_up_fee: Number.isNaN(e.target.valueAsNumber) ? null : e.target.valueAsNumber })} /></label>
           <label>Minutes per visit<input type="number" min={5} max={240} step={5} value={d.slot_minutes} onChange={e => set({ slot_minutes: e.target.valueAsNumber || 0 })} /></label>
         </div>
         <fieldset><legend>Working hours</legend>
