@@ -34,6 +34,7 @@ The dashboard is at http://localhost:3000/staff. Its username and password are i
 |---|---|
 | `server/session.py` | One phone call: listening, answering, being interrupted, handing over |
 | `server/speech.py` | Speech to text and text to speech |
+| `server/saved_voice.py` | The greeting and other fixed sentences, kept as sound files |
 | `server/llm.py` | Asks the AI models, and races them when one is slow |
 | `server/tools.py` | What the AI may ask the code to do, and the rules it cannot break |
 | `server/booking.py` | The calendar, waiting list and reminders |
@@ -59,7 +60,7 @@ What keeps the delay low:
 - The first phrase is spoken before the rest of the answer exists.
 - One speech connection stays open for the whole call.
 - The database is in the same process, so lookups take about a millisecond.
-- Clear answers such as a name, a phone number, a birth date or "yes" are handled in code, without asking the AI.
+- Clear answers such as a name, a birth date or "yes" are handled in code, without asking the AI.
 
 Each reply's delay is measured and shown on the call page, in the transcript, and in Reports.
 
@@ -67,17 +68,33 @@ Measured on spoken calls from one home connection, from the caller's last word t
 
 ## Noise, echo and pauses
 
-- **Her own voice.** Without headphones, the receptionist's voice can leak into the microphone. Her own words are recognised and removed, so she does not interrupt herself.
+- **Her own voice.** Without headphones, the receptionist's voice can leak into the microphone. The server compares the rise and fall of the two sounds. Only if her voice really is in the microphone are her words removed, so a caller can repeat them: "yes, tomorrow at 2 PM".
 - **Background talk.** A stray word only makes her pause. A clear word such as "stop", or a few words, makes her stop. Speech much quieter than the caller is ignored while she talks.
-- **Pauses.** If a name, date or phone number stops partway, she waits for the rest.
+- **Pauses.** If a name or date stops partway, she waits for the rest.
 
-`python -m scripts.sound_check` measures this with real speech recognition: eleven calls at once with different accents, room noise, speaker echo, a television and interruptions.
+## Keeping track of the caller
+
+- **Phone numbers are typed.** One misheard digit makes a number useless, so the page opens a box for it. A number that was spoken is put in the box for the caller to check.
+- **Details count in any order.** A name and birth date given in one sentence, or before they were asked for, are found in code and not asked for again.
+- **The AI is reminded where a booking stands** in every turn: what is held, what is known and what is missing.
+
+`python -m scripts.sound_check` measures this with real speech recognition: twelve calls at once with different accents, room noise, speaker echo, a television and interruptions.
+
+## Weak connections
+
+Her voice is streamed live, so lost data would leave the caller in silence. `server/speech.py` compares how much sound has arrived with how much has been played:
+
+- **Slow:** the next replies, and calls in the next 10 minutes, use a compressed format that needs a third of the data.
+- **Stalled for about 2 seconds:** the browser's own voice says the rest, from the phrase where the sound stopped. If that keeps happening, it takes over for the rest of the call. A browser without a voice shows a notice and leaves time to read the reply.
+- **The greeting and four other fixed sentences,** including the emergency message, are saved in `data/voice`, so they never depend on the connection. They are made again when the clinic's details or the voice change.
+
+This doesn't help with hearing the caller, whose speech has to reach the speech service too.
 
 ## What the code guarantees
 
 These do not depend on the AI model behaving:
 
-- A phone number or birth date is used only if the caller said it. Details the AI makes up are ignored.
+- A phone number is used only if the caller typed or confirmed it, and a birth date only if they said it. Details the AI makes up are ignored.
 - A visit is booked, moved or cancelled only after the details were read out, the caller heard them, and the caller answered.
 - A time cannot be booked twice. It is held while the caller decides.
 - Existing visits, lab status and refills need a matching phone number and birth date, with three tries per call.
