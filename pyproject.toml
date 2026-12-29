@@ -1,0 +1,24 @@
+[project]
+name = "clinic-voice-receptionist"
+version = "2.0.0"
+description = "A receptionist you call from the browser"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "module"
+asyncio_default_test_loop_scope = "module"
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I", "UP", "SIM", "RUF"]
+# Curly quotes and dashes are matched on purpose: speech and models use them.
+ignore = ["E501", "RUF001", "RUF002", "RUF003", "SIM105"]
+
+
+[tool.mypy]
+strict = true
+files = ["server", "tests", "scripts"]

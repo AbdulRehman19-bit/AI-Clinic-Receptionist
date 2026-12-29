@@ -1,13 +1,16 @@
-import { DatabaseSync } from 'node:sqlite'
-import type { SQLInputValue } from 'node:sqlite'
-import { mkdirSync } from 'node:fs'
-import path from 'node:path'
-import { config } from './config.ts'
+"""The database: one SQLite file, in this process, so a lookup takes well under a millisecond."""
 
-mkdirSync(path.join(config.dataDir, 'recordings'), { recursive: true })
-export const db = new DatabaseSync(process.env.NODE_ENV === 'test' ? ':memory:' : path.join(config.dataDir, 'clinic.db'))
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
 
-db.exec(`
+from .config import config
+
+Row = dict[str, Any]
+
+SCHEMA = """
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -51,40 +54,81 @@ CREATE TABLE IF NOT EXISTS tasks (
   name TEXT NOT NULL, phone TEXT NOT NULL, detail TEXT NOT NULL, urgent INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS messages (
-  id INTEGER PRIMARY KEY, phone TEXT NOT NULL, body TEXT NOT NULL, link TEXT, kind TEXT NOT NULL, created_at TEXT NOT NULL);
+  id INTEGER PRIMARY KEY, phone TEXT NOT NULL, body TEXT NOT NULL, link TEXT, kind TEXT NOT NULL,
+  created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS lab_reports (
   id INTEGER PRIMARY KEY, patient_id INTEGER NOT NULL REFERENCES patients(id), test TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS staff (
-  id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, name TEXT NOT NULL, role TEXT NOT NULL, pass_hash TEXT NOT NULL);
+  id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, name TEXT NOT NULL, role TEXT NOT NULL,
+  pass_hash TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS staff_sessions (
-  token_hash TEXT PRIMARY KEY, staff_id INTEGER NOT NULL REFERENCES staff(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
+  token_hash TEXT PRIMARY KEY, staff_id INTEGER NOT NULL REFERENCES staff(id) ON DELETE CASCADE,
+  expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY, staff_name TEXT NOT NULL, action TEXT NOT NULL, at TEXT NOT NULL);
-`)
+"""
 
-/** True when this database was made before doctors had these details. */
-export const oldDoctors = !(db.prepare('PRAGMA table_info(doctors)').all() as { name: string }[]).some(c => c.name === 'about')
-if (oldDoctors) db.exec("ALTER TABLE doctors ADD COLUMN follow_up_fee INTEGER; ALTER TABLE doctors ADD COLUMN about TEXT NOT NULL DEFAULT ''")
 
-export type Row = Record<string, any>
-export const all = (sql: string, ...args: SQLInputValue[]) => db.prepare(sql).all(...args) as Row[]
-export const get = (sql: string, ...args: SQLInputValue[]) => db.prepare(sql).get(...args) as Row | undefined
-export const run = (sql: string, ...args: SQLInputValue[]) => db.prepare(sql).run(...args)
-export const insert = (sql: string, ...args: SQLInputValue[]) => Number(run(sql, ...args).lastInsertRowid)
+class Database:
+    """One connection, used only from the event loop."""
 
-export function transaction<T>(fn: () => T): T {
-  db.exec('BEGIN IMMEDIATE')
-  try {
-    const result = fn()
-    db.exec('COMMIT')
-    return result
-  } catch (e) {
-    db.exec('ROLLBACK')
-    throw e
-  }
-}
+    connection: sqlite3.Connection
+    # True when the file was made before doctors had fees for follow-ups and an "about" text.
+    old_doctors = False
 
-export function settings(): Record<string, string> {
-  return Object.fromEntries(all('SELECT key, value FROM settings').map(r => [r.key, r.value]))
-}
+
+_db = Database()
+
+
+def open_database(path: Path | str | None = None) -> None:
+    if path is None:
+        (config.data_dir / "recordings").mkdir(parents=True, exist_ok=True)
+        path = config.data_dir / "clinic.db"
+    connection = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    connection.row_factory = lambda cursor, row: {c[0]: v for c, v in zip(cursor.description, row, strict=True)}
+    connection.executescript(SCHEMA)
+    _db.connection = connection
+    _db.old_doctors = not any(c["name"] == "about" for c in fetch_all("PRAGMA table_info(doctors)"))
+    if _db.old_doctors:
+        run("ALTER TABLE doctors ADD COLUMN follow_up_fee INTEGER")
+        run("ALTER TABLE doctors ADD COLUMN about TEXT NOT NULL DEFAULT ''")
+
+
+def has_old_doctors() -> bool:
+    return _db.old_doctors
+
+
+def fetch_all(sql: str, *args: Any) -> list[Row]:
+    return _db.connection.execute(sql, args).fetchall()
+
+
+def fetch_one(sql: str, *args: Any) -> Row | None:
+    row: Row | None = _db.connection.execute(sql, args).fetchone()
+    return row
+
+
+def run(sql: str, *args: Any) -> None:
+    _db.connection.execute(sql, args)
+
+
+def insert(sql: str, *args: Any) -> int:
+    """Runs an INSERT and returns the new row's id."""
+    row_id = _db.connection.execute(sql, args).lastrowid
+    assert row_id is not None
+    return row_id
+
+
+@contextmanager
+def transaction() -> Iterator[None]:
+    run("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        run("ROLLBACK")
+        raise
+    run("COMMIT")
+
+
+def settings() -> dict[str, str]:
+    return {r["key"]: r["value"] for r in fetch_all("SELECT key, value FROM settings")}
