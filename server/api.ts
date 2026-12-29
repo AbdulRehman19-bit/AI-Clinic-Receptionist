@@ -69,7 +69,7 @@ const publicRoutes: Record<string, Handler> = {
     return {
       speech: !!config.deepgram.key, ai: llmReady(), clinic: s.clinic_name, receptionist: s.receptionist_name, emergency: s.emergency_number, recorded: s.record_calls === 'yes', keepDays: Number(s.keep_days),
       currency: s.currency,
-      doctors: all('SELECT name, specialty, fee, follow_up_fee FROM doctors WHERE active = 1'),
+      doctors: all('SELECT name, specialty, about, fee, follow_up_fee FROM doctors WHERE active = 1'),
       sample: get(`SELECT name, phone, dob FROM patients WHERE phone = '5550142' AND name = 'Emily Carter'`) ?? null,
     }
   },

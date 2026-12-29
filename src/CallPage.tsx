@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from './api.ts'
 import { BLANK, Call } from './call.ts'
-import type { Snapshot } from './call.ts'
+import type { Latency, Snapshot } from './call.ts'
+import { Check } from './Icons.tsx'
 import { Voice } from './Voice.tsx'
 import { birthDate, length, phoneNumber, seconds } from './dates.ts'
 
 interface Status {
   speech: boolean; ai: boolean; clinic: string; receptionist: string; emergency: string; recorded: boolean; keepDays: number
-  currency: string; doctors: { name: string; specialty: string; fee: number; follow_up_fee: number | null }[]; sample: { name: string; phone: string; dob: string } | null
+  currency: string; doctors: { name: string; specialty: string; about: string; fee: number; follow_up_fee: number | null }[]; sample: { name: string; phone: string; dob: string } | null
 }
 
 const STATE_TEXT: Record<Snapshot['state'], string> = {
@@ -19,9 +20,12 @@ export function CallPage() {
   const [offline, setOffline] = useState(false)
   const [snap, setSnap] = useState<Snapshot>(BLANK)
   const [draft, setDraft] = useState('')
+  const [ripple, setRipple] = useState(0)
   const [now, setNow] = useState(Date.now())
   const call = useRef<Call | null>(null)
   const log = useRef<HTMLDivElement>(null)
+  const heading = useRef<HTMLHeadingElement>(null)
+  const input = useRef<HTMLInputElement>(null)
 
   useEffect(() => { api<Status>('status').then(setStatus, () => setOffline(true)) }, [])
   useEffect(() => { if (status) document.title = `${status.clinic}: talk to the receptionist` }, [status])
@@ -32,19 +36,25 @@ export function CallPage() {
     const t = setInterval(() => setNow(Date.now()), 500)
     return () => clearInterval(t)
   }, [live])
-  useEffect(() => { log.current?.scrollTo({ top: log.current.scrollHeight, behavior: 'smooth' }) }, [snap.lines, snap.partial])
+  useEffect(() => { log.current?.scrollTo({ top: log.current.scrollHeight }) }, [snap.lines, snap.partial, snap.next, snap.state])
 
-  const start = (mic: boolean) => {
+  const start = (mic: boolean, next = '') => {
     call.current?.hangUp()
     call.current = new Call(setSnap)
-    void call.current.start(mic)
+    void call.current.start(mic, next)
   }
   const levels = useCallback(() => call.current?.levels() ?? { mic: 0, voice: 0 }, [])
+  // The button that was pressed is gone once the call begins, so move the keyboard somewhere useful.
+  useEffect(() => { if (snap.startedAt) (snap.mic ? heading.current : input.current)?.focus({ preventScroll: true }) }, [snap.startedAt, snap.mic])
+
   const missing = status ? [!status.speech && 'DEEPGRAM_API_KEY', !status.ai && 'GROQ_API_KEY'].filter(Boolean) : []
   const talked = snap.startedAt ? Math.max(0, ((snap.endedAt || now) - snap.startedAt) / 1000) : 0
+  const name = status?.receptionist ?? 'Receptionist'
+  const emergency = snap.actions.some(a => a.title === 'Staff alerted')
+  const heading1 = snap.state === 'idle' ? 'Call the clinic' : STATE_TEXT[snap.state]
 
   return (
-    <div className="call-page">
+    <div className={`call-page ${snap.state === 'idle' ? '' : 'in-call'}`}>
       <header className="top">
         <span className="brand">{status?.clinic ?? 'Clinic'}</span>
         <a href="/staff">Staff dashboard</a>
@@ -53,28 +63,25 @@ export function CallPage() {
       <main className="call-main">
         <section className="phone" aria-label="Phone call">
           <div className="phone-head">
-            {snap.state === 'idle' ? (
-              <>
-                <h1>Call the clinic</h1>
-                <p>{status?.receptionist ?? 'The receptionist'} answers right away. Book, move or cancel a visit, or ask a question.</p>
-              </>
-            ) : (
-              <>
-                <h1 aria-live="polite">{STATE_TEXT[snap.state]}</h1>
-                <p className="timer">{length(talked)}</p>
-              </>
-            )}
+            <h1 ref={heading} tabIndex={-1}><span key={heading1} className="swap">{heading1}</span></h1>
+            {snap.state === 'idle'
+              ? <p>{name} answers right away. Book, move or cancel a visit, or ask a question.</p>
+              : <p className="timer">{length(talked)}</p>}
+            {/* Listening, thinking and speaking are left out, so a screen reader does not talk over the call. */}
+            <span className="hidden" role="status">{['connecting', 'ringing', 'staff', 'ended'].includes(snap.state) ? heading1 : ''}</span>
           </div>
-          <Voice levels={levels} live={live} />
-          <div className="legend"><span>{snap.state === 'staff' ? 'Staff' : status?.receptionist ?? 'Receptionist'}</span><span className="you">You</span></div>
+          <Voice levels={levels} state={snap.state} ripple={ripple} />
+          <div className="legend"><span className={snap.state === 'staff' ? 'person' : ''}>{snap.state === 'staff' ? 'Staff' : name}</span><span className="you">You</span></div>
 
           <div className="phone-foot">
+            {emergency && status && <div className="urgent-call" role="alert"><strong>If anyone is in danger, call {status.emergency} now.</strong><a href={`tel:${status.emergency}`}>Call {status.emergency}</a></div>}
             {snap.notice && <p className="notice" role="alert">{snap.notice}</p>}
             {offline && <p className="notice" role="alert">The server cannot be reached. Start it and reload this page.</p>}
             {!live ? (
               <div className="row">
-                <button className="call-button" disabled={!status} onClick={() => start(true)}>{snap.state === 'ended' ? 'Call again' : 'Start call'}</button>
+                <button className="call-button" disabled={!status} onPointerEnter={() => setRipple(n => n + 1)} onFocus={() => setRipple(n => n + 1)} onClick={() => start(true)}>{snap.state === 'ended' ? 'Call again' : 'Start call'}</button>
                 <button className="quiet on-dark" disabled={!status} onClick={() => start(false)}>Type instead</button>
+                {snap.state === 'ended' && <button className="link on-dark" onClick={() => setSnap(BLANK)}>Back to start</button>}
               </div>
             ) : (
               <div className="row">
@@ -82,12 +89,7 @@ export function CallPage() {
                 {snap.mic && <button className="quiet on-dark" aria-pressed={snap.muted} onClick={() => call.current?.mute(!snap.muted)}>{snap.muted ? 'Unmute' : 'Mute'}</button>}
               </div>
             )}
-            {snap.latency && (
-              <p className="latency">
-                Last reply started {seconds(snap.latency.total)} after you stopped.
-                <span> {snap.latency.silence > 0 && `Making sure you finished ${seconds(snap.latency.silence)}. `}Thinking {seconds(snap.latency.thinking)}, voice {seconds(snap.latency.voice)}.</span>
-              </p>
-            )}
+            {snap.latency && <ReplyTime l={snap.latency} />}
             {snap.state === 'idle' && status && (
               <p className="small">{status.recorded ? `Calls are recorded and deleted after ${status.keepDays} days. ` : ''}This is a demo, not a real clinic. In an emergency, call your local emergency number.</p>
             )}
@@ -101,21 +103,23 @@ export function CallPage() {
               <p>Open the <code>.env</code> file in the project folder, add {missing.join(' and ')}, then restart the server.</p>
             </div>
           )}
-          {snap.lines.length === 0 && !live ? <Ideas status={status} /> : (
-            <div className="log" ref={log} role="log" aria-live="polite" tabIndex={0}>
+          {snap.lines.length === 0 && !live ? <Ideas status={status} say={t => start(false, t)} /> : (
+            <div className="log" ref={log} role="log" aria-live={snap.mic ? 'off' : 'polite'} tabIndex={0} aria-label="What was said">
               {snap.lines.map(l => l.role === 'note' ? <p key={l.id} className="log-note">{l.text}</p> : (
-                <div key={l.id} className={`turn ${l.role}`}>
-                  <span className="who">{l.role === 'agent' ? status?.receptionist : 'You'}{l.replyMs !== undefined && <span className="ms">{seconds(l.replyMs)}</span>}</span>
-                  <p>{l.text}</p>
+                <div key={l.id} className={`turn ${l.role} ${l.heard ? 'heard' : ''}`}>
+                  <span className="who">{l.role === 'agent' ? name : 'You'}{l.replyMs !== undefined && <span className="ms">{seconds(l.replyMs)}</span>}</span>
+                  <p>{l.role === 'agent' ? <Words text={l.text} /> : l.text}</p>
                 </div>
               ))}
               {snap.partial && <div className="turn caller now"><span className="who">You</span><p>{snap.partial}</p></div>}
+              {snap.next && <div className="turn caller now"><span className="who">You, after the greeting</span><p>{snap.next}</p></div>}
+              {snap.state === 'thinking' && <div className="turn agent typing" aria-hidden="true"><span className="who">{name}</span><p><i /><i /><i /></p></div>}
             </div>
           )}
           {live && (
             <form className="type" onSubmit={e => { e.preventDefault(); if (draft.trim()) { call.current?.say(draft); setDraft('') } }}>
-              <input aria-label="Type to the receptionist" placeholder="Type here if you prefer" value={draft} maxLength={500} onChange={e => setDraft(e.target.value)} />
-              <button disabled={!draft.trim()}>Send</button>
+              <input ref={input} aria-label={`Type to ${snap.state === 'staff' ? 'staff' : name}`} placeholder={snap.state === 'staff' ? 'Type to staff' : snap.mic ? 'Type here if you prefer' : `Type to ${name}`} value={draft} maxLength={500} onChange={e => setDraft(e.target.value)} />
+              <button disabled={!draft.trim() || snap.state === 'connecting'}>Send</button>
             </form>
           )}
           {(snap.actions.length > 0 || snap.texts.length > 0) && (
@@ -123,7 +127,7 @@ export function CallPage() {
               {snap.actions.length > 0 && (
                 <div>
                   <h2>Done on this call</h2>
-                  <ul className="done">{snap.actions.map((a, i) => <li key={i}><strong>{a.title}</strong><span>{a.detail}</span></li>)}</ul>
+                  <ul className="done">{snap.actions.map((a, i) => <li key={i}><Check /><div><strong>{a.title}</strong><span>{a.detail}</span></div></li>)}</ul>
                 </div>
               )}
               {snap.texts.length > 0 && (
@@ -141,18 +145,31 @@ export function CallPage() {
   )
 }
 
-function Ideas({ status }: { status: Status | null }) {
+/** Each word appears as it arrives. Words already on screen stay still. */
+const Words = ({ text }: { text: string }) => <>{text.split(/(?<=\s)/).map((w, i) => <span key={i} className="word">{w}</span>)}</>
+
+/** Where the wait before the last reply went, drawn to scale. */
+function ReplyTime({ l }: { l: Latency }) {
+  const parts = [['Making sure you finished', l.silence, 'a'], ['Thinking', l.thinking, 'b'], ['Voice', l.voice, 'c']] as const
+  const shown = parts.filter(p => p[1] > 0)
+  return (
+    <div className="latency">
+      <p>Last reply started {seconds(l.total)} after you stopped</p>
+      <div key={`${l.total}-${l.thinking}`} className="latency-bar" aria-hidden="true">{shown.map(([n, ms, c]) => <i key={n} className={c} style={{ flexGrow: ms }} />)}</div>
+      <p className="latency-key">{shown.map(([n, ms, c]) => <span key={n} className={c}>{n} {seconds(ms)}</span>)}</p>
+    </div>
+  )
+}
+
+const SAY = ["I'd like to see someone about my knee.", 'My son needs a vaccination on Thursday afternoon.', 'What do I need to do before a fasting blood test?', 'How much does Dr. Keller charge?', 'Can I talk to a person?']
+
+function Ideas({ status, say }: { status: Status | null; say: (text: string) => void }) {
   if (!status) return null
   return (
     <div className="ideas">
       <h2>Things to say</h2>
-      <ul className="say">
-        <li>I'd like to see someone about my knee.</li>
-        <li>My son needs a vaccination on Thursday afternoon.</li>
-        <li>What do I need to do before a fasting blood test?</li>
-        <li>How much does Dr. Keller charge?</li>
-        <li>Can I talk to a person?</li>
-      </ul>
+      <p>Say these on a call, or choose one to try it without a microphone.</p>
+      <ul className="say">{SAY.map(t => <li key={t}><button onClick={() => say(t)}>{t}</button></li>)}</ul>
       {status.sample && (
         <>
           <h2>Try it as an existing patient</h2>
@@ -165,7 +182,12 @@ function Ideas({ status }: { status: Status | null }) {
         </>
       )}
       <h2>Doctors</h2>
-      <ul className="doctors">{status.doctors.map(d => <li key={d.name}><strong>{d.name}</strong><span>{d.specialty}</span><span>{status.currency}{d.fee} a visit{d.follow_up_fee !== null && `, ${status.currency}${d.follow_up_fee} follow-up`}</span></li>)}</ul>
+      <ul className="doctors">{status.doctors.map(d => (
+        <li key={d.name}>
+          <div><strong>{d.name}</strong><span>{d.specialty}</span>{d.about && <span>{d.about}</span>}</div>
+          <div className="price"><strong>{status.currency}{d.fee}</strong>{d.follow_up_fee !== null && <span>{status.currency}{d.follow_up_fee} follow-up</span>}</div>
+        </li>
+      ))}</ul>
     </div>
   )
 }

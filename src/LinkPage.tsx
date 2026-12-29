@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api } from './api.ts'
+import { Check } from './Icons.tsx'
 
 interface Info { kind: 'appointment' | 'offer'; clinic: string; doctor: string; when: string; status: string; confirmed?: boolean; ref?: string }
 
@@ -18,7 +19,8 @@ export default function LinkPage({ token }: { token: string }) {
   return (
     <main className="link-page">
       <p className="brand">{info?.clinic}</p>
-      {info && <h1>{title}</h1>}
+      {info && (info.confirmed || info.status === 'done') && info.status !== 'cancelled' && <Check />}
+      {info && <h1 key={title}><span className="swap">{title}</span></h1>}
       {info && info.status !== 'ended' && <p className="link-when">{info.doctor}<br />{info.when}</p>}
       {info?.ref && <p>Reference {info.ref}</p>}
       {error && <p className="error" role="alert">{error}</p>}
