@@ -3,25 +3,34 @@
 import asyncio
 import json
 import re
+import shutil
+import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from functools import partial
 from typing import Any
 
 import httpx
+import numpy as np
 import pytest
 import pytest_asyncio
 from websockets.asyncio.client import connect
 
-from server import hub
+from server import hub, saved_voice
 from server.booking import book, find_slots
-from server.db import Row, fetch_one
+from server.config import config
+from server.db import Row, fetch_one, run
 from server.llm import unpause_all
+from server.speech import Tts
 from server.tools import CallState, run_tool
 
 from .stand_ins import Caller, Clinic, Messages, Says, call_page, until
 
-# What a caller says to give the details below.
+# What a caller types to give the details below.
 DETAILS = "Book me in please. Maria Lopez, 555 0190, born May 5th 1985"
+
+
+OFFER = "Would you like Friday at 1:30 PM, or tomorrow at 2 PM?"
 
 
 def slot() -> str:
@@ -73,6 +82,8 @@ async def fresh(clinic: Clinic) -> AsyncIterator[None]:
     clinic.ai.requests.clear()
     clinic.backup.requests.clear()
     clinic.speech.spoken.clear()
+    clinic.speech.speed, clinic.speech.hangs_after = 0, 0
+    Tts.light_until = 0
     yield
     for c in clinic.calls:
         await c.close()
@@ -95,7 +106,7 @@ async def test_a_full_booking(clinic: Clinic) -> None:
         lambda m: uses(("confirm_change", {})) if "yes" in last_user(m).lower() else uses(("prepare_booking", d))
     )
     c = await clinic.call()
-    await c.say(DETAILS)
+    await c.type(DETAILS)
     await c.answered(r"Is that right")
     assert not booked(d["start"])
     assert slot() != d["start"], "the time is held while the caller decides"
@@ -111,7 +122,7 @@ async def test_the_model_cannot_book_without_asking_the_caller(clinic: Clinic) -
     d = details()
     clinic.think(lambda m: uses(("prepare_booking", d), ("confirm_change", {})))
     c = await clinic.call()
-    await c.say(DETAILS)
+    await c.type(DETAILS)
     await c.answered(r"Is that right")
     assert not booked(d["start"])
 
@@ -127,8 +138,10 @@ async def test_invented_details_are_ignored_and_clear_answers_need_no_model(clin
     used = len(clinic.ai.requests)
     await c.say("Maria Lopez.")
     await c.answered("phone number")
-    await c.say("It's 555 0190")
+    assert c.got("phone_box", open=True, value="")
+    await c.send(t="phone", text="555 0190")
     await c.answered("date of birth")
+    assert c.phone_box == (False, "")
     await c.say("May the 5th 19 85")
     await c.answered(r"Maria Lopez.*5 ?5 ?5,? 0190.*May 5, 1985.*Is that right")
     await c.say("Yes, that is right, thank you.")
@@ -152,7 +165,7 @@ async def test_a_reason_given_at_the_start_is_not_asked_for_again(clinic: Clinic
     c = await clinic.call()
     await c.say("I have a rash")
     await c.answered("suit")
-    await c.say("Yes. Maria Lopez, 555 0190, May 5th 1985")
+    await c.type("Yes. Maria Lopez, 555 0190, May 5th 1985")
     await c.answered("Is that right")
 
 
@@ -160,7 +173,7 @@ async def test_a_detail_can_be_corrected_after_the_read_back(clinic: Clinic) -> 
     d = details()
     clinic.think(lambda m: uses(("prepare_booking", {"patient_name": "Pedro Lopez"} if "Pedro" in last_user(m) else d)))
     c = await clinic.call()
-    await c.say(DETAILS)
+    await c.type(DETAILS)
     await c.answered("Maria Lopez.*right")
     await c.say("No, it is Pedro")
     await c.answered("Pedro Lopez.*right")
@@ -184,13 +197,33 @@ async def test_no_never_confirms_but_no_that_is_fine_does(clinic: Clinic) -> Non
 
     clinic.think(brain)
     c = await clinic.call()
-    await c.say(DETAILS)
+    await c.type(DETAILS)
     await c.answered("right")
     await c.say("No, a different day")
     await c.answered("What should I change")
     assert "did not agree" in refusals[0]
     assert not booked(d["start"])
     await c.say("no no that is fine")
+    await until("booked", lambda: booked(d["start"]))
+
+
+async def test_an_answer_that_is_not_a_yes_never_confirms_even_if_the_model_thinks_so(clinic: Clinic) -> None:
+    d = details()
+
+    def brain(m: Messages) -> Says:
+        if (t := last_tool(m)) and "not said yes" in t.get("error", ""):
+            return Says("I have it, thank you. Is everything right?")
+        return uses(("confirm_change", {}))
+
+    clinic.think(lambda m: uses(("prepare_booking", d)))
+    c = await clinic.call()
+    await c.type(DETAILS)
+    await c.answered("Is that right")
+    clinic.think(brain)
+    await c.say("I have already provided the date of birth.")
+    await c.answered("Is everything right")
+    assert not booked(d["start"])
+    await c.say("Sounds good to me")
     await until("booked", lambda: booked(d["start"]))
 
 
@@ -260,7 +293,7 @@ async def test_an_early_yes_gets_one_short_check_and_never_a_second(
     clinic.think(lambda m: uses(("prepare_booking", d)))
     c = await clinic.call()
     c.slow = True
-    await c.say(DETAILS)
+    await c.type(DETAILS)
     await _hears(c, share)
     used = len(clinic.ai.requests)
     await c.say("yes")
@@ -277,7 +310,7 @@ async def test_yes_in_two_parts_does_not_cut_off_the_confirmation(clinic: Clinic
     d = details()
     clinic.think(lambda m: uses(("prepare_booking", d)))
     c = await clinic.call()
-    await c.say(DETAILS)
+    await c.type(DETAILS)
     await c.answered("Is that right")
     c.slow = True
     await c.say("Yes.")
@@ -305,7 +338,7 @@ async def test_hearing_something_else_does_not_count_as_hearing_the_details(clin
     clinic.think(brain)
     c = await clinic.call()
     c.slow = True
-    await c.say(DETAILS)
+    await c.type(DETAILS)
     await _hears(c, 0.1)
     c.slow = False
     await c.say("wait is there parking")
@@ -333,6 +366,144 @@ async def test_times_come_from_the_right_doctor_even_when_the_ai_leaves_the_doct
     assert {f["doctor"] for f in found[0]["free"]} == {"Dr. Thomas Keller"}
 
 
+# ---- Keeping track of the caller's details
+
+
+async def test_details_given_together_in_any_order_are_never_asked_for_again(clinic: Clinic) -> None:
+    """From a real call: the birth date came with the name, and she asked for it twice more."""
+    d = details()
+    clinic.think(lambda m: uses(("prepare_booking", {"doctor_id": 1, "start": d["start"], "reason": "Knee pain"})))
+    c = await clinic.call()
+    await c.say("The first one please")
+    await c.answered("full name")
+    used = len(clinic.ai.requests)
+    await c.say("The full name of the patient is John Labric, and the date of birth is 12th of January 2004.")
+    await c.answered("type the phone number")
+    await c.send(t="phone", text="0302 922480")
+    await c.answered(r"John Labric.*030 292 2480.*January 12, 2004.*Is that right")
+    assert len(clinic.ai.requests) == used, "the model can't lose what it never handles"
+    assert not any("date of birth" in x for x in c.agent())
+
+
+async def test_a_detail_the_model_forgets_to_pass_on_is_found_in_what_was_said(clinic: Clinic) -> None:
+    d = details()
+
+    def brain(m: Messages) -> Says:
+        if "rash" in last_user(m):
+            return Says("Which time suits you?")
+        return uses(("prepare_booking", {"doctor_id": 1, "start": d["start"], "reason": "Rash"}))
+
+    clinic.think(brain)
+    c = await clinic.call()
+    await c.say("My name is Laura Bennett and I have a rash")
+    await c.answered("suits you")
+    await c.say("The first one, and I was born on June 5th 1990")
+    await c.answered("type the phone number")
+
+
+async def test_someone_booking_for_their_child_is_still_asked_for_the_childs_name(clinic: Clinic) -> None:
+    d = details()
+    clinic.think(lambda m: uses(("prepare_booking", {"doctor_id": 1, "start": d["start"]})))
+    c = await clinic.call()
+    await c.say("My name is Laura Bennett and it is for my son")
+    await c.answered("patient's full name")
+
+
+async def test_a_question_in_the_middle_keeps_the_booking_and_the_model_is_told_where_it_stands(
+    clinic: Clinic,
+) -> None:
+    d = details()
+
+    def brain(m: Messages) -> Says:
+        if "why" in last_user(m).lower():
+            return Says("So the clinic can text you a confirmation.")
+        return uses(("prepare_booking", {"doctor_id": 1, "start": d["start"], "reason": "Check-up"}))
+
+    clinic.think(brain)
+    c = await clinic.call()
+    await c.say("The first one please")
+    await c.answered("full name")
+    await c.say("Maria Lopez.")
+    await c.answered("type the phone number")
+    await c.say("Why do you need that")
+    await c.answered("text you a confirmation")
+    told = last_user(clinic.ai.requests[-1]["messages"])
+    assert re.search("Already given, never ask again: name Maria Lopez.*Still missing: phone, date of birth", told)
+    assert c.phone_box == (True, ""), "the box stays open"
+    assert not any("System note" in e.get("text", "") for e in c.events)
+    await c.send(t="phone", text="5550190")
+    await c.answered("date of birth")
+
+
+async def test_one_name_is_enough_once_the_full_name_was_asked_for_twice(clinic: Clinic) -> None:
+    d = details()
+    clinic.think(lambda m: uses(("prepare_booking", {"doctor_id": 1, "start": d["start"], "reason": "Check-up"})))
+    c = await clinic.call()
+    await c.say("The first one please")
+    await c.answered("full name")
+    await c.type("Abdullah")
+    await c.answered("first and last name")
+    await c.type("Just Abdullah")
+    await c.answered("type the phone number")
+
+
+# ---- Phone numbers
+
+
+async def _until_phone(clinic: Clinic) -> Caller:
+    d = details()
+    clinic.think(lambda m: uses(("prepare_booking", {"doctor_id": 1, "start": d["start"], "reason": "Check-up"})))
+    c = await clinic.call()
+    await c.say("The first one please")
+    await c.answered("full name")
+    await c.say("Maria Lopez.")
+    await c.answered("type the phone number")
+    return c
+
+
+@pytest.mark.parametrize("answer", ["typed", "yes"])
+async def test_a_spoken_number_is_put_on_the_screen_to_check(clinic: Clinic, answer: str) -> None:
+    c = await _until_phone(clinic)
+    await c.say("It's 0302 922480")
+    await c.answered("put the number I heard on your screen")
+    assert c.phone_box == (True, "0302922480")
+    if answer == "typed":
+        await c.send(t="phone", text="03029922480")
+    else:
+        await c.say("Yes, that is right.")
+    await c.answered("date of birth")
+    await c.say("May 5th 1985")
+    await c.answered("Is that right")
+    assert ("0302 992 2480" if answer == "typed" else "030 292 2480") in c.last
+
+
+async def test_too_few_digits_are_ignored_and_typing_keeps_the_call_alive(clinic: Clinic) -> None:
+    c = await _until_phone(clinic)
+    for text in ("555", "", "1" * 16):
+        await c.send(t="phone", text=text)
+    for _ in range(8):
+        await c.send(t="typing")
+        await asyncio.sleep(config.silence_ms / 1000 / 2)
+    assert c.phone_box == (True, "")
+    assert c.last.endswith("press Send."), "she waits quietly"
+
+
+async def test_a_message_for_staff_also_gets_a_typed_number(clinic: Clinic) -> None:
+    clinic.think(
+        lambda m: (
+            Says("Someone will call you back.")
+            if (last_tool(m) or {}).get("done")
+            else uses(("take_message", {"name": "Maria Lopez", "phone": "5550000", "message": "Call me about my bill"}))
+        )
+    )
+    c = await clinic.call()
+    await c.say("Please leave a message about my bill")
+    await c.answered("type the phone number")
+    await c.send(t="phone", text="555 0190")
+    await c.answered("call you back")
+    assert fetch_one("SELECT phone FROM tasks WHERE detail = 'Call me about my bill'") == {"phone": "5550190"}
+
+
 # ---- Privacy
 
 
@@ -352,7 +523,7 @@ async def test_appointments_stay_private_until_phone_and_birth_date_match(clinic
 
     clinic.think(brain)
     c = await clinic.call()
-    await c.say("Cancel my visit. 555 0142, March 14th 1988")
+    await c.type("Cancel my visit. 555 0142, March 14th 1988")
     await c.answered("Is that right")
     assert "verify_patient first" in results[0]["error"]
     assert results[1]["verified"]
@@ -366,6 +537,7 @@ async def test_one_patient_cannot_touch_anothers_visit_and_guessing_is_limited(c
     a = book(patient_id=patient_id("5550167"), doctor_id=1, start=slot(), reason="x", source="test")
     c = CallState(id="none", staff_online=lambda: False, on_action=lambda title, detail: None, on_alert=lambda: None)
     c.turn = 1
+    c.typed = {0}
     c.said = ["555 0142", "14 March 1988, 1 2 3 January 1990"]
 
     def verify(dob: str) -> bool:
@@ -395,13 +567,14 @@ async def test_the_identity_check_asks_waits_and_gives_nothing_away(clinic: Clin
     c = await clinic.call()
     await c.say("When is my next visit")
     await c.answered("phone number")
-    await c.say("555 0142")
+    await c.send(t="phone", text="555 0142")
     await c.answered("date of birth")
     await c.say("March 15th 1988")
     await c.answered("couldn't find a match")
     assert not shown
     assert "Emily" not in c.last
-    await c.say("555 0142")
+    assert c.phone_box == (True, ""), "asked for again, and empty"
+    await c.send(t="phone", text="555 0142")
     await c.answered("date of birth")
     await c.say("March 14th.")
     await asyncio.sleep(0.06)
@@ -517,6 +690,42 @@ async def test_waits_longer_while_the_caller_reads_out_a_number(clinic: Clinic) 
     assert m[0]["thresholds"]["eot_threshold"] == 0.85
 
 
+# ---- Her voice in the microphone
+
+
+async def _hold_a_line(c: Caller, echo: bool) -> None:
+    """Sends a microphone that does, or does not, pick up the sound she has just been playing."""
+    rng = np.random.default_rng(1)
+    loud = np.repeat(rng.uniform(300, 9000, 80), 5)  # Rises and falls every 100 ms, like speech.
+    sound = (np.repeat(loud, 480) * np.sign(rng.normal(size=480 * len(loud)))).astype("<i2")
+    call = next(iter(hub.calls.values()))
+    assert call._reply and call._reply.audible
+    call._leak.will_play(-2, sound.tobytes())
+    mic = np.repeat(loud, 320) * 0.1 * np.sign(rng.normal(size=320 * len(loud))) if echo else np.zeros(320 * len(loud))
+    mic = np.concatenate([np.zeros(16000 // 5), mic + rng.normal(0, 60, len(mic))]).astype("<i2")
+    for i in range(0, len(mic) - 1279, 1280):
+        call._reply.played_ms = i / 16
+        call.on_mic_audio(mic[i : i + 1280].tobytes())
+    assert call._leak.verdict is echo
+
+
+@pytest.mark.parametrize("echo", [False, True])
+async def test_repeating_her_words_is_kept_unless_her_voice_is_in_the_microphone(clinic: Clinic, echo: bool) -> None:
+    """From a real call: "Yes, tomorrow at 2 PM works for me" was cut down to "works for me"."""
+    clinic.think(lambda m: Says("Got it.") if "works" in last_user(m) else Says(OFFER))
+    c = await clinic.call()
+    c.slow = True
+    await c.say("I need a visit")
+    await until("the offer", lambda: c.state == "speaking" and c.got("audio_end", gen=c.gen))
+    await _hold_a_line(c, echo)
+    await c.send(t="done", gen=c.gen)
+    await until("listening", lambda: c.state == "listening")
+    await c.say("Tomorrow at 2 PM works for me.")
+    await c.answered("Got it", listening=False)
+    heard = [x["text"] for x in c.lines.values() if x["role"] == "caller"][-1]
+    assert heard == ("works for me." if echo else "Tomorrow at 2 PM works for me.")
+
+
 # ---- When a service fails
 
 
@@ -589,7 +798,8 @@ async def test_a_question_ends_the_turn_even_if_the_model_answers_it_itself(clin
     clinic.speech.spoken.clear()
     await c.say("Laura Bennett")
     await c.answered("phone number")
-    assert c.last == "And your phone number, please?"
+    assert c.last == "And your phone number, please? You can type it in the box on your screen."
+    assert c.phone_box == (True, "")
     assert not re.search("reason|ready", "".join(clinic.speech.spoken))
     await asyncio.sleep(0.1)
     assert c.state == "listening"
@@ -607,6 +817,109 @@ async def test_speech_drops_then_the_browser_voice_takes_over(clinic: Clinic) ->
     await c.say("And again")
     await until("the browser voice", lambda: c.got("say_local"))
     clinic.speech.refuse = False
+
+
+HOURS = "We are open until six today. You can park behind the building, and it is free."
+
+
+def is_light(clinic: Clinic) -> bool:
+    request = clinic.speech.mouths[-1].request
+    return bool(request and "encoding=mulaw" in request.path)
+
+
+async def test_slow_sound_moves_the_next_replies_to_the_light_format(clinic: Clinic) -> None:
+    c = await clinic.call()
+    assert not is_light(clinic)
+    clinic.think(lambda m: Says(HOURS))
+    clinic.speech.speed = 38_000  # Normal sound needs 48,000 bytes a second, light sound 16,000.
+    await c.type("When are you open?")
+    await until("the light format", lambda: is_light(clinic), 9)
+    await c.answered("free")
+    sound = c.audio
+    await c.type("And again?")
+    await until("the second answer", lambda: c.state == "listening" and len(c.agent()) == 3, 7)
+    assert c.audio - sound > len(HOURS) * 55 * 48, "the light sound is unpacked to the normal rate"
+    assert not c.got("say_local"), "her own voice was enough"
+    await clinic.call()
+    assert is_light(clinic), "the next call starts light"
+
+
+async def test_sound_that_hangs_is_finished_by_the_browser(clinic: Clinic) -> None:
+    c = await clinic.call()
+    clinic.think(lambda m: Says(HOURS))
+    clinic.speech.hangs_after = 2.5
+    began = time.monotonic()
+    await c.type("When are you open?")
+    await until("the browser voice", lambda: c.got("say_local"), 8)
+    # 1.7 seconds for the first sentence, 2.5 of the second, then 2 of silence.
+    assert time.monotonic() - began < 7
+    rest = "".join(e["text"] for e in c.events if e["t"] == "say_local").strip()
+    assert HOURS.endswith(rest) and rest != HOURS, "she goes on from where the sound stopped"
+    await c.answered("free")
+    assert c.last == HOURS, "the conversation shows the sentence once"
+
+    clinic.speech.hangs_after = 0
+    c.events.clear()
+    clinic.think(lambda m: Says("You are welcome."))
+    await c.type("Thanks")
+    await c.answered("welcome")
+    assert not c.got("say_local"), "her own voice is back"
+
+
+async def test_one_voice_for_the_rest_of_the_call_when_even_light_sound_hangs(clinic: Clinic) -> None:
+    c = await clinic.call()
+    clinic.speech.hangs_after = 0.2
+    for n in range(3):
+        c.events.clear()
+        words = f"Answer {n} is on its way to you now."
+        clinic.think(partial(lambda text, m: Says(text), words))
+        await c.type("Hello?")
+        await until("the browser voice", lambda: c.got("say_local"), 6)
+        await c.answered(f"Answer {n}")
+    c.events.clear()
+    sound = c.audio
+    clinic.think(lambda m: Says("The last answer."))
+    await c.type("Hello?")
+    await c.answered("last answer")
+    assert c.got("say_local") and c.audio == sound, "no more waiting for sound that doesn't come"
+
+
+async def test_talking_over_the_browser_voice_stops_her(clinic: Clinic) -> None:
+    c = await clinic.call()
+    c.slow = True
+    clinic.think(lambda m: Says(HOURS))
+    clinic.speech.hangs_after = 1
+    await c.type("When are you open?")
+    await until("the browser voice", lambda: c.got("say_local"), 7)
+    clinic.think(lambda m: Says("Of course."))
+    c.events.clear()
+    await c.say("Wait, can I ask something else please")
+    await until("her to stop", lambda: c.got("clear"))
+    await until("the new answer", lambda: "Of course." in c.last)
+
+
+async def test_fixed_sentences_are_kept_on_this_computer(clinic: Clinic) -> None:
+    folder = config.data_dir / "voice"
+    try:
+        assert await saved_voice.save_sentences()
+        first = {f.name for f in folder.glob("*.pcm")}
+        assert len(first) == 5
+        clinic.speech.spoken.clear()
+        clinic.speech.speed = 500  # So slow that nothing useful would arrive.
+        c = await clinic.call()
+        assert "automated receptionist" in c.last and c.audio > 100_000
+        assert not clinic.speech.spoken, "nothing had to be fetched"
+        assert not c.got("say_local")
+
+        clinic.speech.speed = 0
+        run("UPDATE settings SET value = 'Hillside Clinic' WHERE key = 'clinic_name'")
+        assert await saved_voice.save_sentences()
+        second = {f.name for f in folder.glob("*.pcm")}
+        assert len(second) == 5 and second != first, "a new name gets a new greeting, and the old one is removed"
+    finally:
+        run("UPDATE settings SET value = 'Northgate Family Clinic' WHERE key = 'clinic_name'")
+        saved_voice._sounds.clear()
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 async def test_hearing_drops_and_the_call_continues(clinic: Clinic) -> None:

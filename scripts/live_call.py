@@ -1,4 +1,4 @@
-"""Holds a real spoken call using your keys: python -m scripts.live_call [book | move | fees | questions]
+"""Holds a real spoken call using your keys: python -m scripts.live_call [book | details | move | fees | questions]
 
 The caller is a synthetic voice. The call uses its own temporary database.
 """
@@ -35,12 +35,7 @@ NEW_PATIENT = [
     Reply(r"^(?!.*Laura).*(so that is|is that right|correct\?)", "No, my first name is Laura. L, A, U, R, A."),
     Reply(r"right\?|correct\?|confirm|go ahead|does that (sound|look)", "Yes, that is right."),
     Reply("date of birth|birth ?date|born", "June the fifth, nineteen ninety."),
-    Reply(
-        "(repeat|again|catch|whole).*(phone|number|digit)|(phone|number).*(repeat|again|catch)",
-        "Sure. Five, five, five. Zero, one, eight, eight.",
-    ),
     Reply("again", "June fifth, nineteen ninety."),
-    Reply("phone", "Five five five, zero one eight eight."),
     Reply("name", "Laura Bennett."),
     Reply("reason|what.*(for|about)|concern", "My knee has been hurting for two weeks."),
     Reply("anything else|help you with", "No, that is all. Thank you, bye."),
@@ -52,10 +47,23 @@ SCENARIOS = {
         Reply(r"\d ?(:\d\d)? ?(AM|PM).*\?|which|work for you|suit|prefer", "The first one works for me."),
         *NEW_PATIENT,
     ],
+    # From a real call that went wrong: repeats her words, asks questions, and gives two details at once.
+    "details": [
+        Reply("how can i help", "I want to book an appointment for my knee pain."),
+        Reply(r"(AM|PM).*\?|which|work for you", "What is the specialization of Doctor Thomas Keller?"),
+        Reply(r"\?", "Yes, the first one with Doctor Thomas Keller works for me."),
+        Reply("full name", "Which time are you holding?"),
+        Reply(
+            "name",
+            "The full name of the patient is John Bennett, and the date of birth is the twelfth of January, two thousand "
+            "and four.",
+        ),
+        Reply(r"right\?|correct\?", "Yes, that is right."),
+        Reply("birth", "I have already provided the date of birth."),
+        Reply("anything else|help you with", "No, that is all. Thank you, bye."),
+    ],
     "move": [
         Reply("how can i help", "Hello, I need to move my appointment to a later day."),
-        Reply("again|couldn't", "It is five five five, zero one four two."),
-        Reply("phone", "It is five five five, zero one four two."),
         Reply("birth|born", "March fourteenth, nineteen eighty eight."),
         Reply("birth|born", "It is March the fourteenth, nineteen eighty eight."),
         Reply(r"right\?|correct\?|confirm|go ahead", "Yes please."),
@@ -90,6 +98,7 @@ async def main(name: str) -> None:
     clips = dict(zip(script, await asyncio.gather(*(voice("arcas", r.say) for r in script)), strict=True))
     async with running(server_config(create_app(), 0)) as port:
         phone = await Phone.call(port)
+        phone.number = "555 0142" if name == "move" else "555 0188"
         start = time.monotonic()
         delays: list[int] = []
         shown = ""
@@ -129,7 +138,10 @@ async def main(name: str) -> None:
                 return
             answered = phone.said_id
             show()
-            if not reply:
+            if not reply or "Send" in phone.said:
+                if "Send" in phone.said:
+                    log(f"TYPES   {phone.number}")
+                    return
                 log("        (caller has nothing to say to that)")
                 return
             script.remove(reply)

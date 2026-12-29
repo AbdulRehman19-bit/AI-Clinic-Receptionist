@@ -15,6 +15,7 @@ os.environ.update(
     GROQ_MODELS="main",
     GROQ_LAST_RESORT="none",
     GEMINI_API_KEY="x",
+    SAVE_VOICE="false",
     RING_MS="400",
     SILENCE_MS="600",
     MAX_LIVE_CALLS="2",

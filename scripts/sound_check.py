@@ -50,7 +50,7 @@ def brain(m: Messages, body: dict[str, Any]) -> Says:
     if m[-1]["role"] == "tool":
         r = json.loads(m[-1]["content"])
         return Says(f"{r['offer']}. Which suits you?" if "free" in r else "Which detail should I change?")
-    said = m[-1]["content"].lower()
+    said = m[-1]["content"].split("\n(System note")[0].lower()
     if matches("open|hours", said):
         return Says(LONG)
     if matches("knee|appointment|see someone", said):
@@ -61,7 +61,7 @@ def brain(m: Messages, body: dict[str, Any]) -> Says:
     if matches("first|that one|tomorrow", said):
         found = json.loads([x for x in m if x["role"] == "tool"][-1]["content"])
         return Says(tools=[("prepare_booking", {"doctor_id": 4, "start": found["free"][0]["start"]})])
-    return Says(f"You said: {m[-1]['content']}. Is there anything else?")
+    return Says(f"You said: {said}. Is there anything else?")
 
 
 @dataclass
@@ -69,6 +69,8 @@ class Step:
     on: str
     say: str = ""
     type: str = ""
+    # Typed into the box for the phone number.
+    phone: str = ""
     # Speak while she is talking, this far into her reply.
     after_ms: int = 0
 
@@ -125,8 +127,20 @@ BOOK = [
     Step("how can i help", "Hi, I'd like to see someone about my knee."),
     Step("suits you", "The first one, please."),
     Step("full name", "Laura Bennett."),
-    Step("phone number", "Five five five, zero one eight eight."),
+    Step("phone number", phone="555 0188"),
     Step("date of birth", "June the fifth, nineteen ninety."),
+    Step("is that right", "Yes, that is right."),
+]
+# Says her words back to her, as in a real call that went wrong, and gives two details at once.
+REPEATS = [
+    BOOK[0],
+    Step("suits you", "Yes, tomorrow, the first one with Doctor Thomas Keller works for me."),
+    Step(
+        "full name",
+        "The patient's full name is Laura Bennett, and the date of birth is June the fifth, nineteen ninety.",
+    ),
+    Step("phone number", "It is five five five, zero one eight eight."),
+    Step("on your screen", phone="555 0188"),
     Step("is that right", "Yes, that is right."),
 ]
 HOURS = Step("how can i help", type="When are you open?")
@@ -139,6 +153,7 @@ SCENES = [
     Scene("British voice, room noise", BOOK, _booked, who="draco", noise=250),
     Scene("Australian voice, loud noise", BOOK, _booked, who="hyperion", noise=700),
     Scene("Filipino voice, quiet talker", BOOK, _booked, who="amalthea", gain=0.15, noise=60),
+    Scene("repeats her words", REPEATS, _booked),
     Scene("booking with speaker echo", BOOK, _booked, who="andromeda", echo=0.12, noise=60),
     *(Scene(f"hears herself at {echo:.0%}", [HOURS], _finished, echo=echo, noise=40) for echo in (0.05, 0.15, 0.4)),
     Scene(
@@ -203,7 +218,9 @@ async def hold(s: Scene, port: int) -> Result:
             answered = phone.said
             if len(chatter):
                 asyncio.get_running_loop().call_later(7, play_tv)
-            if step.type:
+            if step.phone:
+                await phone.send(t="phone", text=step.phone)
+            elif step.type:
                 await phone.send(t="text", text=step.type)
             else:
                 phone.track = clips[step.say]

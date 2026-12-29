@@ -31,7 +31,7 @@ def brain(m: Messages, body: dict[str, Any]) -> Says:
         if "free" in r:
             return Says(f"{r['offer']}. Which suits you?", delay=0.25)
         return Says(r.get("next") or r.get("error") or "Done.")
-    said = [x for x in m if x["role"] == "user"][-1]["content"].lower()
+    said = [x for x in m if x["role"] == "user"][-1]["content"].split("\n(System note")[0].lower()
     if re.search("person|human", said):
         return Says(tools=[("transfer_to_staff", {"reason": "asked for a person"})])
     if re.search("knee|appointment|visit", said):

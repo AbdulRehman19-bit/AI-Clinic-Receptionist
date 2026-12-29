@@ -61,6 +61,8 @@ class Phone:
         self._leak = deque([SILENCE, SILENCE])  # Sound takes a moment to travel from the speaker to the microphone.
         self._random = np.random.default_rng()
         self._reader = asyncio.create_task(self._read())
+        # Typed into the box on the page when she asks for a phone number.
+        self.number = ""
         self.on_event: Callable[[dict[str, Any]], None] = lambda m: None
         self.over = False
         self.state = ""
@@ -116,6 +118,8 @@ class Phone:
                 self.quiet_since = time.monotonic()
             case "line" if m["role"] == "agent":
                 self.said, self.said_id = m["text"], m["id"]
+            case "phone_box" if m["open"] and self.number:
+                asyncio.get_running_loop().call_later(4, self._type_number)
             case "audio_end" if m["gen"] == self.gen:
                 self._ending = True
             case "pause":
@@ -126,6 +130,9 @@ class Phone:
                 self.sound, self.gen, self.started, self._paused = SILENCE, -1, False, False
             case "end":
                 self.over = True
+
+    def _type_number(self) -> None:
+        self._typing = asyncio.create_task(self.send(t="phone", text=self.number))
 
     def listening_for(self, seconds: float) -> bool:
         """The receptionist has been waiting for the caller for this long."""

@@ -109,8 +109,9 @@ class Listener:
         self.silence_ms = 0
 
     def on_voice_turn(self, text: str, silence_ms: int) -> None:
-        self.heard = self.heard or text
-        self.silence_ms = self.silence_ms or silence_ms
+        # A pause after "Hello" can end a turn, so keep adding to it.
+        self.heard = f"{self.heard} {text}".strip()
+        self.silence_ms = silence_ms
 
     def on_speech_start(self, text: str) -> None: ...
     def on_speech(self, text: str) -> None: ...
@@ -165,7 +166,7 @@ async def check_speech() -> None:
     for step in range(len(mic) // 1280):
         stt.send(mic[step * 1280 : (step + 1) * 1280].tobytes())
         await asyncio.sleep(max(0, (step + 1) * 0.08 - (time.perf_counter() - begun)))
-        if listener.heard:
+        if "appointment" in listener.heard.lower():
             break
     stt.close()
     if "appointment" in listener.heard.lower():

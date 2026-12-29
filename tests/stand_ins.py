@@ -135,6 +135,10 @@ class FakeDeepgram:
         self.configs: list[dict[str, Any]] = []
         self.refuse = False
         self.mute_next = False
+        # Bytes of sound a second, like a weak connection. 0 means no limit.
+        self.speed = 0
+        # Seconds of sound after which a reply hangs without the connection closing.
+        self.hangs_after = 0.0
 
     async def connection(self, ws: ServerConnection) -> None:
         assert ws.request
@@ -158,6 +162,8 @@ class FakeDeepgram:
 
     async def _speak(self, ws: ServerConnection) -> None:
         waiting = ""
+        assert ws.request
+        light = "encoding=mulaw" in ws.request.path
         async for data in ws:
             m = json.loads(data)
             if m["type"] == "Speak":
@@ -170,12 +176,27 @@ class FakeDeepgram:
                     return
                 # 60 ms of sound per letter, close to real speech.
                 if waiting.strip():
-                    await ws.send(_tone(len(waiting) * 60 * 24))
+                    await self._send_sound(ws, len(waiting) * 60, light)
                 waiting = ""
                 await ws.send(json.dumps({"type": "Flushed", "sequence_id": 0}))
             elif m["type"] == "Clear":
                 waiting = ""
                 await ws.send(json.dumps({"type": "Cleared", "sequence_id": 0}))
+
+    async def _send_sound(self, ws: ServerConnection, length_ms: int, light: bool) -> None:
+        sound = b"\x90\x10" * (length_ms * 8) if light else _tone(length_ms * 24)
+        if not self.speed and not self.hangs_after:
+            await ws.send(sound)
+            return
+        a_second = 16_000 if light else 48_000
+        piece = a_second // 10
+        for at in range(0, len(sound), piece):
+            if self.hangs_after and at >= self.hangs_after * a_second:
+                await ws.wait_closed()
+                return
+            if self.speed:
+                await asyncio.sleep(piece / self.speed)
+            await ws.send(sound[at : at + piece])
 
 
 async def hear(ear: ServerConnection, event: str, transcript: str) -> None:
@@ -241,6 +262,15 @@ class Caller:
 
     async def say(self, text: str) -> None:
         await say(self.ear, text)
+
+    async def type(self, text: str) -> None:
+        await self.send(t="text", text=text)
+
+    @property
+    def phone_box(self) -> tuple[bool, str]:
+        """Whether the page is showing the box for the phone number, and what is in it."""
+        boxes = [e for e in self.events if e["t"] == "phone_box"]
+        return (boxes[-1]["open"], boxes[-1]["value"]) if boxes else (False, "")
 
     async def hear(self, event: str, text: str) -> None:
         await hear(self.ear, event, text)

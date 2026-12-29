@@ -10,6 +10,7 @@ from server.heard import (
     is_goodbye,
     is_half_answer,
     read_birth_date,
+    read_details,
     read_name,
     read_phone,
     read_reason,
@@ -19,6 +20,7 @@ from server.heard import (
     said_yes,
 )
 from server.safety import is_emergency, is_filler, is_listening_noise
+from server.speech import Unpacker, text_left
 from server.text import Chunker, for_reading, tidy_heard
 
 EMERGENCIES = """
@@ -169,12 +171,42 @@ def test_reads_a_phone_number(text: str, phone: str | None) -> None:
         ("I was born on the 2nd of May, 2007", "2007-05-02"),
         ("June the 5th 19", None),
         ("1990", None),
-        ("05/06/1990", None),
+        ("05/06/1990", "1990-05-06"),
+        ("09/13/2004", "2004-09-13"),
+        ("13/09/2004", "2004-09-13"),
+        ("The date of birth is 01-12-2004.", "2004-01-12"),
+        ("33/14/2004", None),
         ("June or July 5 1990", None),
     ],
 )
 def test_reads_a_birth_date(text: str, date: str | None) -> None:
     assert read_birth_date(text) == date
+
+
+@pytest.mark.parametrize(
+    ("text", "found", "only"),
+    [
+        (
+            "The full name of the patient is John Labric, and the date of birth is 12th of January 2004.",
+            {"name": "John Labric", "dob": "2004-01-12"},
+            True,
+        ),
+        (
+            "My name is John Smith, born March 14th 1988, phone 5550142",
+            {"name": "John Smith", "dob": "1988-03-14", "phone": "5550142"},
+            True,
+        ),
+        ("The patient name is Abdul Rahman.", {"name": "Abdul Rahman"}, True),
+        ("No, the date of birth is 13th of January 2004.", {"dob": "2004-01-13"}, True),
+        ("My name is Laura Bennett and I have a rash", {"name": "Laura Bennett"}, False),
+        ("I have already provided the date of birth.", {}, False),
+        ("Yes. Tomorrow at 2 PM works for me.", {}, False),
+        ("Abdul Rahman", {}, False),
+        ("No.", {}, False),
+    ],
+)
+def test_reads_several_details_from_one_answer(text: str, found: dict[str, str], only: bool) -> None:
+    assert read_details(text) == (found, only)
 
 
 def test_reads_a_reason_and_a_yes() -> None:
@@ -266,6 +298,16 @@ def test_what_the_caller_adds_after_an_echo_is_kept_word_for_word() -> None:
     assert r.rest == "Yes, that is right."
 
 
+def test_an_echo_is_followed_past_a_misheard_word() -> None:
+    said = (
+        "Thank you. Please type the phone number in the box on your screen, then press Send. "
+        "And the patient's date of birth?"
+    )
+    heard = "Thank you. Please type the phone number in the box on your screen and press send, and the"
+    assert split_echo(heard, said).rest == ""
+    assert split_echo(f"{heard} patient's date of birth? June the 5th", said).rest == "June the 5th"
+
+
 def test_ordinary_replies_are_not_mistaken_for_an_echo() -> None:
     for heard in ["Can I bring my son on Saturday?", "What about the weekend", "No, I need to cancel it"]:
         assert split_echo(heard, HOURS).rest == heard
@@ -292,3 +334,30 @@ def test_quiet_speech_is_background_only_once_the_caller_has_been_heard() -> Non
     assert loudness.is_background()
     hear(5000, 15)
     assert not loudness.is_background()
+
+
+# ---- Her voice on a weak connection
+
+
+def test_light_sound_is_the_same_whatever_size_the_pieces_arrive_in() -> None:
+    light = bytes(np.random.default_rng(1).integers(0, 256, 4801, dtype=np.uint8))
+    whole = Unpacker()(light)
+    assert len(whole) == 4800 * 3  # 24 kHz in two bytes, from 16 kHz in one.
+    unpack = Unpacker()
+    pieces = b"".join(unpack(light[i : i + 7]) for i in range(0, len(light), 7))
+    assert np.abs(np.frombuffer(whole, "<i2").astype(int) - np.frombuffer(pieces, "<i2")).max() <= 1
+    assert Unpacker()(b"\xff" * 3) == bytes(6), "silence stays silent"
+
+
+@pytest.mark.parametrize(
+    ("sound_ms", "left"),
+    [
+        (0, "Dr. Thomas Keller is free tomorrow, at 1 PM. Does that suit you?"),
+        (900, "Dr. Thomas Keller is free tomorrow, at 1 PM. Does that suit you?"),
+        (2600, "at 1 PM. Does that suit you?"),
+        (3500, "Does that suit you?"),
+        (9000, ""),
+    ],
+)
+def test_the_rest_starts_at_the_phrase_where_the_sound_stopped(sound_ms: int, left: str) -> None:
+    assert text_left("Dr. Thomas Keller is free tomorrow, at 1 PM. Does that suit you?", sound_ms) == left
