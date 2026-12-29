@@ -67,6 +67,18 @@ test('settings reach the receptionist on the next call', async () => {
   const { systemPrompt, emergencyLine } = await import('../server/prompt.ts')
   assert.match(systemPrompt(true), /Free guest wifi/); assert.match(emergencyLine(), /1 1 2/)
 })
+test('fees and doctor details can be edited and reach the receptionist', async () => {
+  const { systemPrompt } = await import('../server/prompt.ts')
+  const d = (await api('GET', '/api/doctors')).body[0]
+  assert.equal((await api('PUT', `/api/doctors/${d.id}`, { ...d, fee: 52, follow_up_fee: 31, about: 'Speaks French.' })).status, 200)
+  assert.match(systemPrompt(true), /Speaks French\. Visit \d+ minutes\. Fee \$52, follow-up \$31\./)
+  await api('PUT', `/api/doctors/${d.id}`, { ...d, fee: 52, follow_up_fee: null })
+  assert.match(systemPrompt(true), /Fee \$52\. Hours/)
+  assert.equal((await api('PUT', `/api/doctors/${d.id}`, { ...d, fee: -5 })).status, 400)
+  const shown = (await api('GET', '/api/status')).body
+  assert.deepEqual([shown.currency, shown.doctors[0].fee, shown.doctors[0].follow_up_fee], ['$', 52, null])
+  await api('PUT', `/api/doctors/${d.id}`, d)
+})
 test('approving a refill texts the patient; old calls are deleted; actions are logged', async () => {
   run(`INSERT INTO tasks (kind, name, phone, detail, created_at) VALUES ('refill', 'A', '5550142', 'Refill request: Metformin. Two boxes', '2027-01-01T09:00')`)
   const t = get(`SELECT id FROM tasks WHERE kind = 'refill'`)!

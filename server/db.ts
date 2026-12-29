@@ -63,6 +63,10 @@ CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY, staff_name TEXT NOT NULL, action TEXT NOT NULL, at TEXT NOT NULL);
 `)
 
+/** True when this database was made before doctors had these details. */
+export const oldDoctors = !(db.prepare('PRAGMA table_info(doctors)').all() as { name: string }[]).some(c => c.name === 'about')
+if (oldDoctors) db.exec("ALTER TABLE doctors ADD COLUMN follow_up_fee INTEGER; ALTER TABLE doctors ADD COLUMN about TEXT NOT NULL DEFAULT ''")
+
 export type Row = Record<string, any>
 export const all = (sql: string, ...args: SQLInputValue[]) => db.prepare(sql).all(...args) as Row[]
 export const get = (sql: string, ...args: SQLInputValue[]) => db.prepare(sql).get(...args) as Row | undefined

@@ -43,7 +43,7 @@ function fullDoctor(d: Row) {
   }
 }
 const DoctorBody = z.object({
-  name: text, specialty: text, sees: z.string().trim().max(500), fee: z.number().int().min(0).max(100000), slot_minutes: z.number().int().min(5).max(240), active: z.boolean(),
+  name: text, specialty: text, sees: z.string().trim().max(500), fee: z.number().int().min(0).max(100000), follow_up_fee: z.number().int().min(0).max(100000).nullable().default(null), about: z.string().trim().max(300).default(''), slot_minutes: z.number().int().min(5).max(240), active: z.boolean(),
   hours: z.array(z.object({ weekday: z.number().int().min(0).max(6), start: time, end: time })).max(30),
   leave: z.array(z.object({ from_date: date, to_date: date })).max(50),
 })
@@ -54,7 +54,7 @@ function saveDoctor(id: number | null, body: unknown): number {
   for (const l of d.leave) if (l.to_date < l.from_date) throw new HttpError(400, 'Leave must end on or after its first day.')
   return transaction(() => {
     const doctorId = id ?? insert('INSERT INTO doctors (name, specialty, fee, slot_minutes) VALUES (?, ?, 0, 15)', d.name, d.specialty)
-    run('UPDATE doctors SET name = ?, specialty = ?, sees = ?, fee = ?, slot_minutes = ?, active = ? WHERE id = ?', d.name, d.specialty, d.sees, d.fee, d.slot_minutes, d.active ? 1 : 0, doctorId)
+    run('UPDATE doctors SET name = ?, specialty = ?, sees = ?, fee = ?, follow_up_fee = ?, about = ?, slot_minutes = ?, active = ? WHERE id = ?', d.name, d.specialty, d.sees, d.fee, d.follow_up_fee, d.about, d.slot_minutes, d.active ? 1 : 0, doctorId)
     run('DELETE FROM doctor_hours WHERE doctor_id = ?', doctorId)
     run('DELETE FROM doctor_leave WHERE doctor_id = ?', doctorId)
     for (const h of d.hours) run('INSERT INTO doctor_hours (doctor_id, weekday, start, end) VALUES (?, ?, ?, ?)', doctorId, h.weekday, h.start, h.end)
@@ -68,7 +68,8 @@ const publicRoutes: Record<string, Handler> = {
     const s = settings()
     return {
       speech: !!config.deepgram.key, ai: llmReady(), clinic: s.clinic_name, receptionist: s.receptionist_name, emergency: s.emergency_number, recorded: s.record_calls === 'yes', keepDays: Number(s.keep_days),
-      doctors: all('SELECT name, specialty FROM doctors WHERE active = 1'),
+      currency: s.currency,
+      doctors: all('SELECT name, specialty, fee, follow_up_fee FROM doctors WHERE active = 1'),
       sample: get(`SELECT name, phone, dob FROM patients WHERE phone = '5550142' AND name = 'Emily Carter'`) ?? null,
     }
   },

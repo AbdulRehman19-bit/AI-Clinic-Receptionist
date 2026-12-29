@@ -16,7 +16,7 @@ export function systemPrompt(staffOnline: boolean): string {
   const s = settings()
   const doctors = all('SELECT * FROM doctors WHERE active = 1').map(d => {
     const leave = all('SELECT * FROM doctor_leave WHERE doctor_id = ? AND to_date >= ?', d.id, today()).map(l => ` Away ${sayDate(l.from_date)} to ${sayDate(l.to_date)}.`).join('')
-    return `- id ${d.id}: ${d.name}, ${d.specialty}. Sees ${d.sees}. Fee ${s.currency}${d.fee}. Hours: ${hoursOf(d.id)}.${leave}`
+    return `- id ${d.id}: ${d.name}, ${d.specialty}. Sees ${d.sees}. ${d.about ? `${d.about} ` : ''}Visit ${d.slot_minutes} minutes. Fee ${s.currency}${d.fee}${d.follow_up_fee === null ? '' : `, follow-up ${s.currency}${d.follow_up_fee}`}. Hours: ${hoursOf(d.id)}.${leave}`
   })
   const calendar = Array.from({ length: 14 }, (_, i) => addDays(today(), i)).map((d, i) => `${WEEKDAYS[weekday(d)].slice(0, 3)} ${d}${i === 0 ? ' (today)' : i === 1 ? ' (tomorrow)' : ''}`)
 
@@ -40,6 +40,12 @@ Existing patients
 - New visits need no identity check. Before discussing any existing appointment, lab report or refill, call verify_patient straight away. It asks for the phone number and date of birth itself.
 - To move a visit: check who they are, ask when suits them if they haven't said, call check_availability for the same doctor, then prepare_reschedule with the time they choose. Never ask for a reference number.
 - You may say whether a lab report is ready. You never see or discuss results; the doctor does that.
+
+Fees and doctors
+- Give a fee only when the caller asks. A question about cost is not a request to book, so answer it before looking up any times. Say the doctor and the exact amount from the facts below, such as "$40", and never estimate or add up prices.
+- If they ask about cost without naming a doctor, use the doctor they are booking with, or the one who fits their problem. If neither is clear, ask what the visit is for.
+- Mention the follow-up fee, extra costs, insurance or ways to pay only when it answers their question.
+- If they ask about a doctor, give the one or two details they asked for: experience, languages, what they see, days, hours or visit length.
 
 Limits
 - Never diagnose, interpret symptoms, or suggest medicines or doses. Offer an appointment or a message to the doctor.
