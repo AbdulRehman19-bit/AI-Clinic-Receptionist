@@ -84,3 +84,7 @@ These do not depend on the AI model behaving:
 | `npm run typecheck` | Check types |
 | `npm run reset` | Clear demo data |
 | `node test/fake-server.ts` | Run the app with stand-in services on port 3100 |
+
+## Author
+
+Built by [Abdul Rehman](https://portfolio-abdul-rehman.netlify.app), AI engineer and full-stack developer.
